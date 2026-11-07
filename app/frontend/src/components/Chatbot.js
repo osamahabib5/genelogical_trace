@@ -14,6 +14,8 @@ function Chatbot({ apiUrl }) {
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [revisionDrafts, setRevisionDrafts] = useState({});
+  const [reviewingMessageId, setReviewingMessageId] = useState(null);
 
   const handleSendMessage = async (e) => {
     e.preventDefault();
@@ -33,21 +35,33 @@ function Chatbot({ apiUrl }) {
 
     try {
       const response = await axios.post(
-        `${apiUrl}/queries/ask`,
+        `${apiUrl}/queries/research`,
         { query: input, include_context: true },
         { timeout: 300000 }
       );
 
-      const responseText = (response.data.response || '').trim();
+      const responseText = (response.data.response || response.data.answer || '').trim();
+      const isPendingReview = response.data.status === 'pending_approval';
       const botMessage = {
-        id: messages.length + 2,
+        id: Date.now(),
         text:
           responseText ||
           "I couldn't generate an answer from the retrieved sources. Please try rephrasing your question.",
         sender: 'bot',
         timestamp: new Date(),
         sources: response.data.sources,
-        responseTime: response.data.response_time_seconds
+        responseTime: response.data.response_time_seconds,
+        review: isPendingReview
+          ? {
+              pending: true,
+              threadId: response.data.thread_id,
+              verified: response.data.verified,
+              note: response.data.verification_note
+            }
+          : null,
+        workflowNotice: response.data.agent === false
+          ? 'The agent workflow fell back to direct RAG; human review was not triggered.'
+          : null
       };
 
       setMessages(prev => [...prev, botMessage]);
@@ -55,6 +69,50 @@ function Chatbot({ apiUrl }) {
       setError(`Error: ${err.response?.data?.detail || err.message}`);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleReviewDecision = async (message, decision) => {
+    const feedback = (revisionDrafts[message.id] || '').trim();
+    if (decision === 'revise' && !feedback) {
+      setError('Please add a short note describing what should be revised.');
+      return;
+    }
+
+    setReviewingMessageId(message.id);
+    setLoading(true);
+    setError('');
+    try {
+      const response = await axios.post(
+        `${apiUrl}/queries/research/${encodeURIComponent(message.review.threadId)}/approve`,
+        { feedback: decision === 'revise' ? feedback : '' },
+        { params: { decision }, timeout: 300000 }
+      );
+      const data = response.data;
+      const stillNeedsReview = data.status === 'pending_approval';
+      setMessages((previous) => previous.map((item) => item.id === message.id
+        ? {
+            ...item,
+            text: (data.answer || data.response || item.text).trim(),
+            sources: data.sources || item.sources,
+            review: {
+              pending: stillNeedsReview,
+              threadId: data.thread_id || message.review.threadId,
+              verified: data.verified,
+              note: data.verification_note,
+              outcome: stillNeedsReview ? null : (data.approved ? 'approved' : 'completed')
+            }
+          }
+        : item
+      ));
+      if (decision === 'revise') {
+        setRevisionDrafts((previous) => ({ ...previous, [message.id]: '' }));
+      }
+    } catch (err) {
+      setError(`Review error: ${err.response?.data?.detail || err.message}`);
+    } finally {
+      setLoading(false);
+      setReviewingMessageId(null);
     }
   };
 
@@ -77,6 +135,65 @@ function Chatbot({ apiUrl }) {
               {message.responseTime !== undefined && (
                 <div className="response-time">
                   ⏱ Answered in {formatResponseTime(message.responseTime)}
+                </div>
+              )}
+
+              {message.workflowNotice && (
+                <div className="workflow-notice">{message.workflowNotice}</div>
+              )}
+
+              {message.review?.pending && (
+                <section className="human-review-panel" aria-label="Human approval required">
+                  <strong>Human review required</strong>
+                  <p>
+                    {message.review.verified === false
+                      ? 'The citation check flagged this draft. Review it against the sources before approving.'
+                      : 'Review this draft and its sources before approving it.'}
+                  </p>
+                  {message.review.note && (
+                    <div className="verification-note">
+                      <span>Verifier note:</span> {message.review.note}
+                    </div>
+                  )}
+                  <label htmlFor={`revision-${message.id}`}>
+                    Revision note (required if requesting changes)
+                  </label>
+                  <textarea
+                    id={`revision-${message.id}`}
+                    value={revisionDrafts[message.id] || ''}
+                    onChange={(event) => setRevisionDrafts((previous) => ({
+                      ...previous,
+                      [message.id]: event.target.value
+                    }))}
+                    placeholder="For example: Include the specific duties listed in the cited passage."
+                    disabled={loading}
+                  />
+                  <div className="human-review-actions">
+                    <button
+                      type="button"
+                      className="review-approve-button"
+                      onClick={() => handleReviewDecision(message, 'approve')}
+                      disabled={loading}
+                    >
+                      {reviewingMessageId === message.id ? 'Submitting...' : 'Approve'}
+                    </button>
+                    <button
+                      type="button"
+                      className="review-revise-button"
+                      onClick={() => handleReviewDecision(message, 'revise')}
+                      disabled={loading || !(revisionDrafts[message.id] || '').trim()}
+                    >
+                      Request revision
+                    </button>
+                  </div>
+                </section>
+              )}
+
+              {message.review?.outcome && (
+                <div className={`review-outcome review-outcome-${message.review.outcome}`}>
+                  {message.review.outcome === 'approved'
+                    ? 'Approved by reviewer.'
+                    : 'Review completed.'}
                 </div>
               )}
 

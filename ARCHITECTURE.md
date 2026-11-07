@@ -126,9 +126,10 @@ The application runs as plain local processes — no Docker:
   - `retrieve` — embeds the query and applies the selected strategy. Keyword lookup extracts a named entity (such as `F. Adam`) and searches document text/person names, with vector fallback. Similarity uses vector retrieval, or vector + Postgres full-text RRF when `HYBRID_SEARCH=true`.
   - `generate` — drafts the answer and enforces a cumulative token budget (`AGENT_TOKEN_BUDGET`).
   - `verify` — a second LLM pass audits every footnote citation against the retrieved context.
-  - `approve` — human-in-the-loop gate; with `REQUIRE_HUMAN_APPROVAL=false` it auto-approves. Rejected drafts loop back to `generate`.
-- **State & resume:** runs are checkpointed (`MemorySaver`, swap for a Postgres checkpointer in production) and keyed by `thread_id`; paused runs resume via `POST /api/queries/research/{thread_id}/approve`.
-- **Failure behavior:** the `/research` endpoint falls back to the direct RAG path if the agent errors, so callers always receive an answer. Every node records timings and tool calls into `rag_summary.json`.
+  - `approve` — with `REQUIRE_HUMAN_APPROVAL=true` (the current default), LangGraph interrupts and the React chatbot or lineage summary shows the draft, evidence, verifier note, and Approve / Request revision controls. `approve` completes the graph. `revise` requires feedback, regenerates using the same retrieved context, re-verifies, then pauses for a fresh decision. With the setting false, the node auto-approves.
+- **State & resume:** the graph is keyed by `thread_id` and currently uses in-memory `MemorySaver`. The API resumes a paused run through `POST /api/queries/research/{thread_id}/approve?decision=approve|revise`; revision requests also include JSON feedback. MemorySaver state and the React pending-review card do not survive process restart or browser refresh. Use a persistent checkpointer and persisted review records for durable production approvals.
+- **Frontend routing:** the React chatbot and Family Lineage Explorer's generated AI summary call `/api/queries/research`, not the direct `/api/queries/ask` route. `/ask` remains available to API callers and does not use the LangGraph approval pause. Retrieval-only family and document-search endpoints are unchanged.
+- **Failure behavior:** the `/research` endpoint falls back to direct RAG if the agent raises an exception; that fallback does not enter human review, and the UI shows a notice. Every agent node records timings and tool calls into `rag_summary.json`.
 - **Routing implementation:** `classify_retrieval_approach()` and `extract_keyword_target()` in `llm_service.py` populate `retrieval_approach` / `retrieval_keyword` in graph state; `node_retrieve()` in `agent_orchestration.py` selects the matching RetrievalService calls and records the route in call logs.
 
 ### 1.7 Document Chunking (fixed vs. semantic)
@@ -169,7 +170,7 @@ The application runs as plain local processes — no Docker:
    - All queries are optionally logged in `QueryHistory`.
 
 3. **Agentic research (`/research`):**
-   - The LangGraph workflow classifies the query, retrieves context, generates a draft, verifies citations, and (optionally) waits for human approval before returning — with per-node timings and tool calls logged to `rag_summary.json`. On any agent error, the endpoint falls back to the direct `/ask`-style pipeline.
+   - The LangGraph workflow classifies the query, retrieves context, generates a draft, verifies citations, and waits for human approval when enabled — with per-node timings and tool calls logged to `rag_summary.json`. On any agent error, the endpoint falls back to the direct `/ask`-style pipeline, which does not use the approval pause.
 
 3. **Family/person lookups:**
    - Requests to `/person/{name}` and `/family/{name}` trigger specialized database queries that use indexed ancestry data to locate matching records or connected family members.

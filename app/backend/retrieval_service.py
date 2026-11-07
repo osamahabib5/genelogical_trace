@@ -19,7 +19,8 @@ class RetrievalService:
         db: Session,
         embedding: List[float],
         top_k: int = 8,
-        keyword: Optional[str] = None
+        keyword: Optional[str] = None,
+        candidate_k: Optional[int] = None,
     ) -> List[Dict]:
         """
         Search for document chunks similar to the given embedding.
@@ -27,6 +28,7 @@ class RetrievalService:
         Enriches results with footnote citations.
         """
         try:
+            candidate_k = candidate_k or settings.retrieval_candidate_k
             embedding_str = "[" + ",".join(str(x) for x in embedding) + "]"
 
             if keyword:
@@ -49,12 +51,12 @@ class RetrievalService:
                 rows = db.execute(sql, {
                     "embedding": embedding_str,
                     "keyword": f"%{keyword}%",
-                    "top_k": top_k
+                    "top_k": candidate_k
                 }).fetchall()
 
                 if rows:
                     logger.info(f"Keyword '{keyword}' matched {len(rows)} chunks")
-                    return RetrievalService._enrich_with_footnotes(db, rows)
+                    return RetrievalService._enrich_with_footnotes(db, rows[:top_k])
                 else:
                     logger.info(f"Keyword '{keyword}' matched no chunks, falling back to vector search")
 
@@ -77,11 +79,14 @@ class RetrievalService:
 
             rows = db.execute(sql, {
                 "embedding": embedding_str,
-                "top_k": top_k
+                "top_k": candidate_k
             }).fetchall()
 
-            logger.info(f"Vector search returned {len(rows)} chunks")
-            return RetrievalService._enrich_with_footnotes(db, rows)
+            logger.info(
+                f"Vector search considered {len(rows)} candidates and returned "
+                f"{min(len(rows), top_k)} final chunks"
+            )
+            return RetrievalService._enrich_with_footnotes(db, rows[:top_k])
 
         except Exception as e:
             logger.error(f"Error searching similar chunks: {e}")
@@ -212,15 +217,16 @@ class RetrievalService:
         fused with Reciprocal Rank Fusion. Falls back to vector-only if the
         full-text leg is unavailable (e.g. tsvector column not yet migrated).
         """
-        vector_rows = RetrievalService._vector_chunk_rows(db, embedding, top_k)
+        candidate_k = settings.retrieval_candidate_k
+        vector_rows = RetrievalService._vector_chunk_rows(db, embedding, candidate_k)
         try:
-            fts_rows = RetrievalService._fts_chunk_rows(db, query, top_k)
+            fts_rows = RetrievalService._fts_chunk_rows(db, query, candidate_k)
         except Exception as e:
             logger.warning(f"Full-text leg unavailable ({e}); using vector-only retrieval")
-            return RetrievalService._enrich_with_footnotes(db, vector_rows)
+            return RetrievalService._enrich_with_footnotes(db, vector_rows[:top_k])
 
         if not fts_rows:
-            return RetrievalService._enrich_with_footnotes(db, vector_rows)
+            return RetrievalService._enrich_with_footnotes(db, vector_rows[:top_k])
 
         fused = RetrievalService._rrf_fuse(
             [r[0] for r in vector_rows],
@@ -233,8 +239,8 @@ class RetrievalService:
         ordered = sorted(fused.items(), key=lambda kv: kv[1], reverse=True)[:top_k]
         rows = [by_id[cid] for cid, _ in ordered if cid in by_id]
         logger.info(
-            f"Hybrid search fused {len(vector_rows)} vector + {len(fts_rows)} text "
-            f"hits into {len(rows)} chunks"
+            f"Hybrid search fused candidate pools of {len(vector_rows)} vector + "
+            f"{len(fts_rows)} text hits into {len(rows)} final chunks"
         )
         return RetrievalService._enrich_with_footnotes(db, rows)
 

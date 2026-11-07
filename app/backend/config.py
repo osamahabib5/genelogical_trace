@@ -66,7 +66,11 @@ class Settings(BaseSettings):
     # tokens toward this budget, so a small limit yields empty answers.
     temperature: float = 0.1
     max_tokens: int = 1500
+    # Number of document chunks passed to answer generation (final context size).
     max_results: int = 8
+    # Fixed candidate depth for each retrieval leg. Keep this constant when
+    # evaluating different final context sizes.
+    retrieval_candidate_k: int = 20
 
     # Hybrid retrieval: fuse vector cosine + Postgres full-text search
     # (BM25-style keyword ranking) using Reciprocal Rank Fusion. Requires the
@@ -97,7 +101,7 @@ class Settings(BaseSettings):
     # Cumulative completion-token budget per research run.
     agent_token_budget: int = 4000
     # True pauses each research run for human approval before returning.
-    require_human_approval: bool = False
+    require_human_approval: bool = True
 
     # Security guardrail: run a second LLM pass after every /ask answer that
     # audits the draft against the retrieved context and replaces

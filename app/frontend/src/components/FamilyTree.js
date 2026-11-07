@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import axios from 'axios';
+import './FamilyTree.css';
 
 // ── Generation helpers ──────────────────────────────────────────────────────
 const GENERATION_LABELS = [
@@ -300,6 +301,9 @@ function FamilyTree({ apiUrl }) {
   const [familyData, setFamilyData] = useState(null);
   const [docChunks, setDocChunks] = useState([]);
   const [aiSummary, setAiSummary] = useState('');
+  const [aiSources, setAiSources] = useState([]);
+  const [aiReview, setAiReview] = useState(null);
+  const [aiRevisionFeedback, setAiRevisionFeedback] = useState('');
   const [loading, setLoading] = useState(false);
   const [loadingAI, setLoadingAI] = useState(false);
   const [error, setError] = useState('');
@@ -327,15 +331,61 @@ function FamilyTree({ apiUrl }) {
   };
 
   const handleAskAI = async () => {
-    setLoadingAI(true); setAiSummary('');
+    setLoadingAI(true); setAiSummary(''); setAiReview(null); setAiSources([]); setError('');
     try {
-      const res = await axios.post(`${apiUrl}/queries/ask`, {
+      const res = await axios.post(`${apiUrl}/queries/research`, {
         query: `What is the complete family lineage of ${personName}? List each generation from the earliest ancestor down to descendants. Include names, dates, and relationships.`,
         include_context: true
       }, { timeout: 300000 });
-      setAiSummary(res.data.response);
+      setAiSummary(res.data.response || res.data.answer || '');
+      setAiSources(res.data.sources || []);
+      if (res.data.status === 'pending_approval') {
+        setAiReview({
+          pending: true,
+          threadId: res.data.thread_id,
+          verified: res.data.verified,
+          note: res.data.verification_note
+        });
+      } else if (res.data.agent === false) {
+        setAiReview({ notice: 'The agent workflow fell back to direct RAG; human review was not triggered.' });
+      }
     } catch (err) {
-      setAiSummary(`Error: ${err.response?.data?.detail || err.message}`);
+      setError(`Error: ${err.response?.data?.detail || err.message}`);
+    } finally {
+      setLoadingAI(false);
+    }
+  };
+
+  const handleAIReview = async (decision) => {
+    const feedback = aiRevisionFeedback.trim();
+    if (decision === 'revise' && !feedback) {
+      setError('Please add a short note describing what should be revised.');
+      return;
+    }
+    setLoadingAI(true);
+    setError('');
+    try {
+      const res = await axios.post(
+        `${apiUrl}/queries/research/${encodeURIComponent(aiReview.threadId)}/approve`,
+        { feedback: decision === 'revise' ? feedback : '' },
+        { params: { decision }, timeout: 300000 }
+      );
+      const data = res.data;
+      setAiSummary(data.answer || data.response || aiSummary);
+      setAiSources(data.sources || aiSources);
+      if (data.status === 'pending_approval') {
+        setAiReview({
+          pending: true,
+          threadId: data.thread_id || aiReview.threadId,
+          verified: data.verified,
+          note: data.verification_note
+        });
+      } else {
+        setAiReview({ outcome: data.approved ? 'approved' : 'completed' });
+      }
+      if (decision === 'revise') setAiRevisionFeedback('');
+    } catch (err) {
+      setError(`Review error: ${err.response?.data?.detail || err.message}`);
     } finally {
       setLoadingAI(false);
     }
@@ -392,6 +442,60 @@ function FamilyTree({ apiUrl }) {
               <div className="ft-ai-summary">
                 <h4>✦ AI LINEAGE SUMMARY</h4>
                 <p>{aiSummary}</p>
+                {aiSources.length > 0 && (
+                  <div className="ft-ai-sources">
+                    <strong>Retrieved sources</strong>
+                    {aiSources.map((source, index) => (
+                      <div key={source.id || index}>
+                        {source.document_title || source.person_name || `Source ${index + 1}`}
+                        {source.page_number ? ` — Page ${source.page_number}` : ''}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {aiReview?.pending && (
+                  <div className="ft-human-review">
+                    <strong>Human review required</strong>
+                    <p>
+                      {aiReview.verified === false
+                        ? 'The citation check flagged this draft. Review it against the sources before approving.'
+                        : 'Review this draft and its sources before approving.'}
+                    </p>
+                    {aiReview.note && <p className="ft-verification-note">Verifier note: {aiReview.note}</p>}
+                    <label htmlFor="family-lineage-revision">
+                      Revision note (required if requesting changes)
+                    </label>
+                    <textarea
+                      id="family-lineage-revision"
+                      value={aiRevisionFeedback}
+                      onChange={(event) => setAiRevisionFeedback(event.target.value)}
+                      placeholder="Describe what the agent should correct or add."
+                      disabled={loadingAI}
+                    />
+                    <div className="ft-human-review-actions">
+                      <button
+                        type="button"
+                        onClick={() => handleAIReview('approve')}
+                        disabled={loadingAI}
+                      >
+                        {loadingAI ? 'Submitting…' : 'Approve'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleAIReview('revise')}
+                        disabled={loadingAI || !aiRevisionFeedback.trim()}
+                      >
+                        Request revision
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {aiReview?.notice && <p className="ft-workflow-notice">{aiReview.notice}</p>}
+                {aiReview?.outcome && (
+                  <p className="ft-review-outcome">
+                    {aiReview.outcome === 'approved' ? 'Approved by reviewer.' : 'Review completed.'}
+                  </p>
+                )}
               </div>
             )}
 

@@ -59,6 +59,85 @@
   font-style: italic;
 }
 
+/* ── Human-in-the-loop review ── */
+.human-review-panel {
+  margin-top: 0.9rem;
+  padding: 0.9rem;
+  border: 1px solid #d9b45b;
+  border-left: 4px solid #d9a21b;
+  border-radius: 6px;
+  background: #fff9e8;
+  color: #443719;
+}
+
+.human-review-panel p {
+  margin: 0.4rem 0 0.7rem;
+  line-height: 1.4;
+}
+
+.verification-note,
+.workflow-notice {
+  margin: 0.5rem 0;
+  padding: 0.55rem;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.045);
+  font-size: 0.85rem;
+  line-height: 1.4;
+}
+
+.verification-note span { font-weight: 700; }
+
+.human-review-panel label {
+  display: block;
+  margin: 0.65rem 0 0.3rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.human-review-panel textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 64px;
+  padding: 0.55rem;
+  border: 1px solid #cbbf9d;
+  border-radius: 4px;
+  font: inherit;
+  resize: vertical;
+}
+
+.human-review-actions {
+  display: flex;
+  gap: 0.5rem;
+  margin-top: 0.65rem;
+}
+
+.human-review-actions button {
+  padding: 0.55rem 0.9rem;
+  border: 0;
+  border-radius: 4px;
+  color: white;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.review-approve-button { background: #26734d; }
+.review-revise-button { background: #5b6474; }
+
+.human-review-actions button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.review-outcome {
+  margin-top: 0.7rem;
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.review-outcome-approved { color: #26734d; }
+.review-outcome-completed { color: #5b6474; }
+.workflow-notice { color: #6b4d0b; }
+
 /* ── Sources section ── */
 .message-sources {
   margin-top: 0.75rem;

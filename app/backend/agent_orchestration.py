@@ -16,7 +16,7 @@ Settings (see config.py / .env):
 import logging
 import time
 import uuid
-from typing import Any, Dict, List, TypedDict
+from typing import Any, Dict, List, Optional, TypedDict
 
 from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.memory import MemorySaver
@@ -47,6 +47,7 @@ def _console(step: int, name: str, detail: str) -> None:
 
 class ResearchState(TypedDict, total=False):
     query: str
+    final_chunk_count: int
     mode: str                 # low | high | max
     retrieval_approach: str   # keyword | similarity
     retrieval_keyword: str
@@ -57,6 +58,7 @@ class ResearchState(TypedDict, total=False):
     note: str
     verified: bool
     verification_note: str
+    revision_feedback: str
     approved: bool
     tool_log: List[str]
     step_log: List[Dict[str, Any]]
@@ -165,6 +167,8 @@ def node_retrieve(state: ResearchState, config: RunnableConfig) -> ResearchState
     t0 = time.perf_counter()
     db = _db(config)
     query_chars = len(state["query"])
+    final_chunk_count = int(state.get("final_chunk_count", settings.max_results))
+    candidate_chunk_count = settings.retrieval_candidate_k
     embedding = _call(
         state,
         "embedding_service.embed_text",
@@ -178,36 +182,46 @@ def node_retrieve(state: ResearchState, config: RunnableConfig) -> ResearchState
     if approach == "keyword" and keyword:
         chunk_search = RetrievalService.search_similar_chunks
         ancestry_search = RetrievalService.search_by_person_name
-        chunks_call = lambda: chunk_search(db, embedding, keyword=keyword, top_k=8)
+        chunks_call = lambda: chunk_search(
+            db, embedding, keyword=keyword, top_k=final_chunk_count,
+            candidate_k=candidate_chunk_count,
+        )
         ancestry_call = lambda: ancestry_search(db, keyword) or RetrievalService.search_ancestry_data(
             db, embedding, top_k=5
         )
         chunks_name = "RetrievalService.search_similar_chunks"
         ancestry_name = "RetrievalService.search_by_person_name"
         retrieval_arguments = {
-            "top_k": 8, "query_chars": query_chars,
+            "top_k": final_chunk_count, "candidate_top_k": candidate_chunk_count,
+            "query_chars": query_chars,
             "approach": "keyword", "keyword_chars": len(keyword),
         }
     elif settings.hybrid_search:
         chunk_search = RetrievalService.search_hybrid_chunks
         ancestry_search = RetrievalService.search_hybrid_ancestry
-        chunks_call = lambda: chunk_search(db, embedding, state["query"], top_k=8)
+        chunks_call = lambda: chunk_search(
+            db, embedding, state["query"], top_k=final_chunk_count
+        )
         ancestry_call = lambda: ancestry_search(db, embedding, state["query"], top_k=5)
         chunks_name = "RetrievalService.search_hybrid_chunks"
         ancestry_name = "RetrievalService.search_hybrid_ancestry"
         retrieval_arguments = {
-            "top_k": 8, "query_chars": query_chars,
+            "top_k": final_chunk_count, "candidate_top_k": candidate_chunk_count,
+            "query_chars": query_chars,
             "approach": "similarity", "hybrid": True,
         }
     else:
         chunk_search = RetrievalService.search_similar_chunks
         ancestry_search = RetrievalService.search_ancestry_data
-        chunks_call = lambda: chunk_search(db, embedding, top_k=8)
+        chunks_call = lambda: chunk_search(
+            db, embedding, top_k=final_chunk_count, candidate_k=candidate_chunk_count
+        )
         ancestry_call = lambda: ancestry_search(db, embedding, top_k=5)
         chunks_name = "RetrievalService.search_similar_chunks"
         ancestry_name = "RetrievalService.search_ancestry_data"
         retrieval_arguments = {
-            "top_k": 8, "query_chars": query_chars,
+            "top_k": final_chunk_count, "candidate_top_k": candidate_chunk_count,
+            "query_chars": query_chars,
             "approach": "similarity", "hybrid": False,
         }
     chunks = _call(
@@ -249,12 +263,20 @@ def node_retrieve(state: ResearchState, config: RunnableConfig) -> ResearchState
 def node_generate(state: ResearchState, config: RunnableConfig) -> ResearchState:
     """Generate the draft answer and enforce the token budget."""
     t0 = time.perf_counter()
+    generation_query = state["query"]
+    revision_feedback = (state.get("revision_feedback") or "").strip()
+    if revision_feedback:
+        generation_query = (
+            f"{generation_query}\n\nHuman reviewer feedback for this revision:\n"
+            f"{revision_feedback}"
+        )
+        state["revision_feedback"] = ""
     answer, usage = _call(
         state,
         "llm_service.generate_response_with_usage",
-        {"context_count": len(state["context"]), "query_chars": len(state["query"])},
+        {"context_count": len(state["context"]), "query_chars": len(generation_query)},
         lambda: llm_service.generate_response_with_usage(
-            state["query"], state["context"]
+            generation_query, state["context"]
         ),
         lambda output: {"answer_chars": len(output[0] or ""), "usage": output[1] or {}},
         node="generate",
@@ -286,13 +308,16 @@ def node_generate(state: ResearchState, config: RunnableConfig) -> ResearchState
 def node_verify(state: ResearchState, config: RunnableConfig) -> ResearchState:
     """Second LLM pass: check every citation against the source context."""
     t0 = time.perf_counter()
+    verification_input = (
+        f"QUESTION: {state['query']}\n\nDRAFT ANSWER:\n{state.get('answer', '')}"
+    )
     try:
         verdict, usage = _call(
             state,
             "llm_service.citation_verifier",
             {"context_count": len(state["context"]), "answer_chars": len(state.get("answer", ""))},
             lambda: llm_service.generate_response_with_usage(
-                state["query"],
+                verification_input,
                 state["context"],
                 system_prompt=VERIFY_PROMPT,
             ),
@@ -322,14 +347,23 @@ def node_approve(state: ResearchState, config: RunnableConfig) -> ResearchState:
     """Human-in-the-loop gate (enabled via REQUIRE_HUMAN_APPROVAL=true)."""
     t0 = time.perf_counter()
     if settings.require_human_approval:
-        decision = interrupt(
+        review = interrupt(
             {
                 "query": state["query"],
                 "draft_answer": state["answer"],
                 "verification": state.get("verification_note"),
             }
         )
+        if isinstance(review, dict):
+            decision = review.get("decision")
+            feedback = str(review.get("feedback") or "").strip()
+        else:
+            # Keep compatibility with callers resuming with a string decision.
+            decision = review
+            feedback = ""
         state["approved"] = decision == "approve"
+        if decision == "revise":
+            state["revision_feedback"] = feedback
         approval = {"required": True, "human": True, "decision": decision}
     else:
         state["approved"] = True
@@ -373,7 +407,13 @@ _graph.add_conditional_edges(
 research_graph = _graph.compile(checkpointer=MemorySaver())
 
 
-def run_research(query: str, db, *, include_eval_data: bool = False) -> Dict[str, Any]:
+def run_research(
+    query: str,
+    db,
+    *,
+    include_eval_data: bool = False,
+    final_chunk_count: Optional[int] = None,
+) -> Dict[str, Any]:
     """Run the research agent for one query. Returns the answer + audit info."""
     thread_id = str(uuid.uuid4())
     config: RunnableConfig = {
@@ -382,6 +422,7 @@ def run_research(query: str, db, *, include_eval_data: bool = False) -> Dict[str
     result = research_graph.invoke(
         {
             "query": query,
+            "final_chunk_count": final_chunk_count or settings.max_results,
             "usage": {},
             "budget_used": 0,
             "tool_log": [],
@@ -410,6 +451,7 @@ def run_research(query: str, db, *, include_eval_data: bool = False) -> Dict[str
             "thread_id": thread_id,
             "answer": result.get("answer", ""),
             "mode": result.get("mode"),
+            "verified": result.get("verified"),
             "verification_note": result.get("verification_note"),
             "sources": (result.get("context") or [])[:3],
             "tool_log": result.get("tool_log", []),
@@ -436,12 +478,36 @@ def run_research(query: str, db, *, include_eval_data: bool = False) -> Dict[str
     }
 
 
-def resume_approval(thread_id: str, db, decision: str) -> Dict[str, Any]:
+def resume_approval(
+    thread_id: str,
+    db,
+    decision: str,
+    feedback: Optional[str] = None,
+) -> Dict[str, Any]:
     """Resume a run paused at the approval gate. decision: 'approve' | 'revise'."""
     config: RunnableConfig = {
         "configurable": {"db": db, "thread_id": thread_id},
     }
-    result = research_graph.invoke(Command(resume=decision), config=config)
+    result = research_graph.invoke(
+        Command(resume={"decision": decision, "feedback": feedback or ""}),
+        config=config,
+    )
+    if "__interrupt__" in result:
+        # A revised draft has passed through verification and needs a new
+        # human decision before the workflow can finish.
+        return {
+            "thread_id": thread_id,
+            "status": "pending_approval",
+            "answer": result.get("answer", ""),
+            "verified": result.get("verified"),
+            "verification_note": result.get("verification_note"),
+            "sources": (result.get("context") or [])[:3],
+            "tool_log": result.get("tool_log", []),
+            "step_log": result.get("step_log", []),
+            "call_trace": result.get("call_log", []),
+            "approval_trace": result.get("approval_log", []),
+            "usage": result.get("usage") or {},
+        }
     return {
         "thread_id": thread_id,
         "status": "complete",

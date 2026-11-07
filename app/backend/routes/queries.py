@@ -34,6 +34,10 @@ class SearchRequest(BaseModel):
     include_ancestry_data: bool = True
 
 
+class ReviewFeedback(BaseModel):
+    feedback: Optional[str] = None
+
+
 def get_db():
     db = SessionLocal()
     try:
@@ -130,12 +134,12 @@ async def search_ancestry(
                 if include_documents:
                     if settings.hybrid_search:
                         results["document_chunks"] = RetrievalService.search_hybrid_chunks(
-                            db, query_embedding, query
+                            db, query_embedding, query, top_k=settings.max_results
                         )
                         event["tools_called"].append("RetrievalService.search_hybrid_chunks")
                     else:
                         results["document_chunks"] = RetrievalService.search_similar_chunks(
-                            db, query_embedding, keyword=keyword
+                            db, query_embedding, keyword=keyword, top_k=settings.max_results
                         )
                         event["tools_called"].append("RetrievalService.search_similar_chunks")
                 if include_ancestry_data:
@@ -209,7 +213,7 @@ async def ask_chatbot(
                     with step_timer(event, "vector retrieval"):
                         if settings.hybrid_search:
                             document_chunks = RetrievalService.search_hybrid_chunks(
-                                db, query_embedding, query, top_k=8
+                                db, query_embedding, query, top_k=settings.max_results
                             )
                             ancestry_records = RetrievalService.search_hybrid_ancestry(
                                 db, query_embedding, query, top_k=5
@@ -220,7 +224,7 @@ async def ask_chatbot(
                             ])
                         else:
                             document_chunks = RetrievalService.search_similar_chunks(
-                                db, query_embedding, top_k=8, keyword=keyword
+                                db, query_embedding, top_k=settings.max_results, keyword=keyword
                             )
                             ancestry_records = RetrievalService.search_ancestry_data(
                                 db, query_embedding, top_k=5
@@ -436,9 +440,12 @@ def research_agent(request: AskRequest, db: Session = Depends(get_db)):
         logger.warning(f"Research agent failed ({e}); falling back to direct RAG")
         embedding = embedding_service.embed_text(query)
         chunks = (
-            RetrievalService.search_hybrid_chunks(db, embedding, query, top_k=8)
+            RetrievalService.search_hybrid_chunks(db, embedding, query, top_k=settings.max_results)
             if settings.hybrid_search
-            else RetrievalService.search_similar_chunks(db, embedding, top_k=8)
+            else RetrievalService.search_similar_chunks(
+                db, embedding, top_k=settings.max_results,
+                candidate_k=settings.retrieval_candidate_k,
+            )
         )
         response, _ = llm_service.generate_response_with_usage(query, chunks)
         return {
@@ -456,14 +463,26 @@ def research_agent(request: AskRequest, db: Session = Depends(get_db)):
 def research_approve(
     thread_id: str,
     decision: str = "approve",
+    review: Optional[ReviewFeedback] = None,
     db: Session = Depends(get_db)
 ):
     """Resume a research run paused at the human-approval gate."""
     if decision not in {"approve", "revise"}:
         raise HTTPException(status_code=400, detail="decision must be 'approve' or 'revise'")
+    feedback = review.feedback if review else None
+    if decision == "revise" and not (feedback or "").strip():
+        raise HTTPException(
+            status_code=400,
+            detail="feedback is required when requesting a revision",
+        )
     try:
         from agent_orchestration import resume_approval
-        return resume_approval(thread_id, db, decision)
+        return resume_approval(
+            thread_id,
+            db,
+            decision,
+            feedback=feedback,
+        )
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Could not resume run: {e}")
 

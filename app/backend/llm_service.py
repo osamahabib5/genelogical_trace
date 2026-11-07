@@ -112,12 +112,16 @@ class LLMService:
         self,
         query: str,
         context: List[Dict],
-        system_prompt: Optional[str] = None
+        system_prompt: Optional[str] = None,
+        thinking_mode: Optional[bool] = None,
     ) -> Tuple[str, Dict[str, int]]:
         """Generate a response and return (content, token_usage).
 
         `token_usage` contains prompt_tokens / completion_tokens / total_tokens
         when the provider reports usage; otherwise it is an empty dict.
+
+        `thinking_mode=False` disables DeepSeek reasoning for this request;
+        `None` preserves the provider's normal behavior.
         """
         if not system_prompt:
             system_prompt = self._get_default_system_prompt()
@@ -140,7 +144,10 @@ class LLMService:
             if self.provider == "openai":
                 return self._call_openai(system_prompt, user_message)
             elif self.provider == "deepseek":
-                return self._call_deepseek(query, system_prompt, user_message)
+                return self._call_deepseek(
+                    query, system_prompt, user_message,
+                    thinking_mode=thinking_mode,
+                )
             elif self.provider == "groq":
                 return self._call_groq(system_prompt, user_message)
             elif self.provider == "azure-foundry":
@@ -224,7 +231,13 @@ class LLMService:
         }
         return data["message"]["content"], usage
 
-    def _call_deepseek(self, query: str, system_prompt: str, user_message: str) -> Tuple[str, Dict[str, int]]:
+    def _call_deepseek(
+        self,
+        query: str,
+        system_prompt: str,
+        user_message: str,
+        thinking_mode: Optional[bool] = None,
+    ) -> Tuple[str, Dict[str, int]]:
         """Call the DeepSeek API (OpenAI-compatible) with classified thinking.
 
         The query is classified with rule_based_classify() and mapped to a
@@ -242,6 +255,22 @@ class LLMService:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_message}
         ]
+
+        if thinking_mode is False:
+            self.last_reasoning_mode = "disabled"
+            logger.info("DeepSeek thinking mode disabled for this request")
+            response = client.chat.completions.create(
+                model=settings.deepseek_model,
+                messages=messages,
+                stream=False,
+                extra_body={"thinking": {"type": "disabled"}},
+                temperature=settings.temperature,
+                max_tokens=settings.max_tokens,
+            )
+            return (
+                response.choices[0].message.content or "",
+                self._usage_from_openai_response(response),
+            )
 
         # No rule match falls back to LOW — the cheap, fast default.
         mode = rule_based_classify(query) or ReasoningMode.LOW

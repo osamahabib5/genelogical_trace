@@ -13,7 +13,7 @@ Questions and sample answers built around the **Genealogy Ancestry Chatbot** pro
 **The three to claim:**
 
 - **RAG (strongest):** full pipeline built end-to-end — ingestion, chunking, embeddings, pgvector retrieval, grounded generation with citations — plus per-step instrumentation and evaluation thinking.
-- **Agentic AI (real, implemented):** a LangChain tool-calling agent (`agent_service.py`) with quality-assessment, cleaning, and database-storage tools, plus a LangGraph multi-step research agent (`agent_orchestration.py`, `/api/queries/research`) — classify → retrieve → generate → verify → approve, with token budgets, citation verification, human-in-the-loop resume, and automatic fallback.
+- **Agentic AI (real, implemented):** a LangChain tool-calling agent (`agent_service.py`) with quality-assessment, cleaning, and database-storage tools, plus a LangGraph research agent (`agent_orchestration.py`, `/api/queries/research`) — classify → retrieve → generate → verify → approve. The React chatbot and Family Lineage Explorer's AI summary call the LangGraph endpoint and display Approve / Request revision controls. Reviewer feedback is passed into regeneration, and the revised draft is verified before it is shown for review again. The workflow has a token budget and falls back to direct RAG on raised agent errors; that fallback does not use the approval pause.
 - **AI infrastructure (involvement at the serving/data tier):** local model serving on Ollama with per-request overhead analysis and batch-size benchmarking, embedding retry/fail-loudly safeguards, Azure PostgreSQL + Blob Storage, connection pooling, and logical-replication DR.
 
 **Supporting (mention as breadth, not a core domain):**
@@ -150,7 +150,7 @@ I can answer from two production-style systems I built:
 > - **Research agent (ReAct with tools):** tools = `search_documents`, `get_footnotes`, `get_person_records`, `query_history`. The agent iterates: search → read → refine query → search again, then synthesizes an answer. Good for "trace the Perkins family across three documents" questions.
 > - **Citation-verifier agent:** implemented — `answer_verifier.py` audits every `/ask` answer against the retrieved context and forces an honest refusal on unsupported claims, and the LangGraph research agent's `verify` node audits footnote citations with a human-in-the-loop gate.
 > - **Document-intake agent:** already partially built — a LangChain agent with tools for quality assessment, cleaning/normalization, and database storage, so unstructured uploads self-normalize into person records.
-> - **Human-in-the-loop researcher copilot:** the agent proposes the answer, shows its evidence chain, and asks the researcher to confirm uncertain links before writing them into the family tree.
+> - **Human-in-the-loop researcher copilot:** implemented for answers in the React chatbot and Family Lineage Explorer. The researcher can approve a verified draft or request a revision with feedback. This currently reviews the generated answer; it does not automatically write lineage changes into the family tree.
 > I'd also implement **guardrails as tools** (allowed-topic checks) and **fallback routing** (DeepSeek → Groq on failure/rate-limit, with a circuit breaker).
 
 ### What tools/services do the implemented agents call?
@@ -159,11 +159,12 @@ I can answer from two production-style systems I built:
 - **LangGraph research workflow (`agent_orchestration.py`):** the graph uses fixed service calls rather than dynamically choosing tools. Its `retrieve` node calls `embedding_service.embed_text`, then either `RetrievalService.search_similar_chunks` plus `search_ancestry_data`, or their hybrid-search counterparts when enabled. `generate` calls `llm_service.generate_response_with_usage` for the answer; `verify` calls the same LLM service with a citation-audit prompt. The workflow records these calls in `tool_log`.
 - **Interview distinction:** the document-intake agent has an LLM-driven tool-calling loop. The LangGraph research agent is an explicitly routed workflow whose nodes call known services; it does not currently expose a set of dynamically selected research tools such as `search_documents` or `get_footnotes`.
 
-### LangChain vs LangGraph — which fits this project?
+### LangChain vs LangGraph — how they fit this project
 
 - **LangChain** — a framework of building blocks for LLM applications: model wrappers, prompt templates, retrievers, vector-store integrations, and tools. Its classic `AgentExecutor` runs a single agent loop (thought → action → observation) until the task is done. *In this project: my `agent_service.py` uses exactly this — three tools (quality assessment, data cleaning, database storage) under an `AgentExecutor` for document intake.*
-- **LangGraph** — a graph-based orchestration library built on top of LangChain, where agent workflows are modeled as explicit **nodes and edges** (a state machine). It adds state persistence/checkpointing, streaming, retries, branching, multi-agent coordination, and human-in-the-loop interrupts.
-- **Recommendation:** LangChain is sufficient for the simple, single-agent intake job I already built — and it remains the right place to define tools and components. But the roadmap for this platform is inherently multi-step and multi-agent — router → research agent (search → read → refine) → citation verifier → optional human approval — with state carried between steps and a human in the loop before family-tree writes. That is precisely LangGraph's sweet spot: explicit control flow, resumable checkpoints, and approval interrupts. So: **keep LangChain for tools/components, adopt LangGraph to orchestrate the research and verification workflows** — also the maintained direction of the ecosystem now that `AgentExecutor` is considered legacy.
+- **LangGraph** — a graph-based orchestration library built on top of LangChain, where agent workflows are modeled as explicit **nodes and edges** (a state machine). It supports checkpointing, streaming, retries, branching, multi-agent coordination, and human-in-the-loop interrupts.
+- **In this project:** LangChain supplies LLM and tool components; LangGraph already orchestrates the research flow. Its `approve` node pauses with `interrupt()` when `REQUIRE_HUMAN_APPROVAL=true`. The React chatbot and lineage AI summary show the draft, sources, verifier note, and approval controls. `Approve` resumes the run to completion; `Request revision` sends reviewer feedback, regenerates and re-verifies the answer, then asks for approval again.
+- **Operational limitation:** state uses in-memory `MemorySaver`, while the pending card lives in React state. A backend restart loses the graph checkpoint; refreshing the browser loses its pending `thread_id`. Durable reviews need a persistent checkpointer plus persisted review records.
 
 ---
 
@@ -337,3 +338,56 @@ I can answer from two production-style systems I built:
 - **Agentic AI** — AI systems that don't just answer — they reason, plan, choose tools, act, and observe results iteratively toward a goal (e.g., ReAct loops), often with guardrails and human oversight. *Example: my LangChain `AgentExecutor` runs a document-intake agent with three tools (quality assessment, data cleaning, database storage), and my rule-based query classifier is an early router pattern that could become an LLM router.*
 - **RAG (Retrieval-Augmented Generation)** — grounding an LLM's answer in fresh, retrieved data (e.g., document chunks from a vector database) so it answers accurately and citable instead of relying on training memory. *Example: my chatbot chunks and embeds historical documents into pgvector, retrieves top-8 chunks + top-5 person records per query, and has DeepSeek answer only from that context with footnote citations.*
 - **MLOps** — the DevOps discipline for machine learning: automating and governing the model lifecycle — data pipelines, training, evaluation, deployment, monitoring, and retraining. *Example: I have the monitoring half — per-step latency, token usage, and cost logging per query, plus a benchmark harness — but no model training/registry/CI-CD for models yet, which I state honestly as the gap.*
+
+
+---
+
+## FullStack Labs — Forward Deployed Engineer (Python + AI)
+
+This section is tailored to the FullStack Labs role and the recruiter’s assessment guidance. The exact Notion challenge prompt was not included in the materials available while preparing these examples, so use these as practice for likely discovery, architecture, implementation, and production questions—not as a prediction of the exact task.
+
+**Assessment reminder:** read the full Notion challenge document before recording and follow its steps in order. The recruiter requires a single continuous recording, visible system clock, discussion of decisions, testing when requested, and a complete ZIP deliverable. Prepare beforehand, then work from your understanding during the recording; do not read prepared answers or use outside help during the assessment.
+
+### 1. A client says, “We need an AI agent for this workflow.” How do you start?
+
+> I treat “we need an agent” as a hypothesis, not a specification. I clarify the business outcome, how the process works today, where decisions and exceptions occur, what data and systems are involved, and what constraints apply. I establish a baseline and measurable success criteria. Then I decide whether the right intervention is workflow simplification, traditional software, automation, RAG, or an agent. I document the scope and trade-offs before building.
+
+### 2. How would you design a RAG assistant for a client’s documents?
+
+> I start by assessing the data sources, formats, permissions, quality, update frequency, and access constraints. The ingestion pipeline extracts and normalizes content, preserves metadata and citations, chunks it, creates embeddings, and stores the vectors and source text with access controls. At query time, I retrieve evidence, optionally combine lexical and vector search, and constrain generation to that evidence. I include citations, an honest fallback when evidence is insufficient, and an evaluation set to measure retrieval and answer quality.
+
+### 3. How would you choose chunking and retrieval strategies?
+
+> I test them against representative questions and expected sources. In my genealogy project, I compared fixed 1,000-character chunks with 100-character overlap against heading-aware semantic chunks on seven questions. Fixed windows scored higher on context recall, 0.83 versus 0.69, and answer rubric, 1.71 versus 1.57. Semantic chunking had slightly higher answer similarity and relevancy, but retrieved less expected evidence. Because this was a small, single-run comparison, I kept fixed windows as the provisional default and would validate on a larger repeated set.
+
+### 4. How do you know whether an AI solution is working?
+
+> I define success from the user’s task, then measure retrieval, answer quality, and operations separately. For RAG, I track context precision and recall, entity recall, faithfulness, answer relevancy, similarity to a gold answer, citation validity, latency, and cost. For an agent, I also track task and goal completion, workflow validity, step efficiency, tool selection and call accuracy, redundant calls, and failures. I inspect per-question regressions and account for judge errors rather than relying on one aggregate score.
+
+### 5. How would you make an agent’s tool use reliable?
+
+> I give tools narrow permissions and explicit input and output schemas. I validate arguments, bound the number of steps and total runtime, and make state-changing actions idempotent where possible. For an ambiguous timeout, I check action status before retrying so I don’t duplicate the action. If the outcome remains uncertain or falls outside the agent’s authority, I escalate to a human with the request context. I log tool inputs, outcomes, and durations for debugging.
+
+### 6. How would you protect a RAG system from prompt injection in retrieved documents?
+
+> I treat retrieved text as untrusted data. In my project, retrieved content is wrapped in explicit document delimiters and angle brackets inside the content are escaped, while the system prompt instructs the model to treat the delimited material as evidence rather than instructions. I would test malicious examples, keep tool permissions narrow, and verify answer claims against retrieved evidence. These controls reduce risk; they don’t make model behavior infallible.
+
+### 7. A model or retrieval change improves one metric but lowers another. How do you decide whether to ship it?
+
+> I connect each metric to the customer outcome and agree on release thresholds before the experiment. I inspect regressions on important cases, repeat the evaluation to check stability, and consider a shadow or limited rollout if evidence is mixed. I document the decision and keep a rollback path. A small benchmark improvement isn’t enough if it harms a critical workflow or has no measurable customer value.
+
+### 8. How would you scale an AI service to one million requests per customer?
+
+> I first clarify the time period, peak rate, concurrency, workload mix, and latency and availability targets. One million requests per day averages about 12 requests per second, but burst traffic and multi-turn workloads determine capacity. I’d use stateless API services, tenant-level quotas and isolation, bounded agent workflows, and queues for long-running tasks. I’d load-test model and tool capacity, add backpressure and graceful fallback behavior, and monitor p95/p99 latency, errors, queue depth, token usage, and cost.
+
+### 9. What would you test in a Python service that calls a customer API?
+
+> I test request and response schemas, authentication and permissions, success and error responses, timeouts, retries, and duplicate requests. For state-changing calls, I use an idempotency key when supported and check the result before retrying an ambiguous timeout. I mock the external service in unit tests, use a sandbox for integration tests, and add end-to-end acceptance cases for the customer’s workflow.
+
+### 10. How would you move an AI feature safely into production?
+
+> I version code, prompts, model settings, and retrieval configuration so results are reproducible. CI runs unit and integration tests plus a golden-set evaluation with thresholds for retrieval, faithfulness, and critical cases. A material regression blocks release. I deploy gradually, monitor latency, cost, tool failures, quality signals, and drift, and provide runbooks and training so the client team can operate the system after handoff.
+
+### 11. Practical challenge: you receive a small Python codebase and are asked to build or improve an AI workflow. How do you approach it?
+
+> I first read the full task and inspect the repository structure, existing interfaces, configuration, and expected deliverables. I identify the smallest end-to-end path that proves the required behavior, then implement it in the project’s existing style rather than introducing unnecessary frameworks. I validate inputs and errors, add or update focused tests, run the requested checks, and explain trade-offs and known limitations as I work. Before submission, I verify the recording time and inspect the ZIP contents against the challenge checklist.

@@ -301,13 +301,13 @@ def _parse_json(content: str) -> Any:
 
 
 def _judge(system_prompt: str, payload: str, attempts: int = 2) -> Any:
-    """One LLM-as-judge call; returns the parsed JSON or None."""
+    """One non-thinking LLM-as-judge call; returns parsed JSON or None."""
     for attempt in range(1, attempts + 1):
         p = payload if attempt == 1 else (
             payload + "\n\n(Respond with valid JSON only — nothing else.)"
         )
         content, usage = llm_service.generate_response_with_usage(
-            p, [], system_prompt
+            p, [], system_prompt, thinking_mode=False
         )
         _add_judge_usage(usage)
         parsed = _parse_json(content)
@@ -910,6 +910,7 @@ def _build_ragas_wrappers():
             base_url=settings.deepseek_base_url,
             temperature=0,
             max_tokens=2000,
+            extra_body={"thinking": {"type": "disabled"}},
         )
     )
     embeddings = LangchainEmbeddingsWrapper(
@@ -1170,7 +1171,7 @@ def main() -> None:
         for i, case in enumerate(cases, 1):
             print(
                 f"[{i}/{len(cases)}] {case['id']} | "
-                f"{case['question'][:70].replace(chr(10), ' ')}",
+                f"{case['question'].replace(chr(10), ' ')}",
                 flush=True,
             )
             try:

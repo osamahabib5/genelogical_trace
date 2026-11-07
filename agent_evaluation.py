@@ -223,7 +223,7 @@ def _expected_tools() -> set:
     return EXPECTED_TOOL_BASE | {chunk, ancestry}
 
 
-def _tool_metrics(result: Dict[str, Any]) -> Dict[str, Any]:
+def _tool_metrics(result: Dict[str, Any], final_chunk_count: int) -> Dict[str, Any]:
     calls = result.get("call_trace") or []
     expected = _expected_tools()
     actual = {call.get("name") for call in calls if call.get("name")}
@@ -249,7 +249,7 @@ def _tool_metrics(result: Dict[str, Any]) -> Dict[str, Any]:
             valid = valid and result_data.get("dimensions") == settings.embedding_dimension
         elif name and name.startswith("RetrievalService.search_"):
             is_ancestry = "ancestry" in name
-            valid = valid and args.get("top_k") == (5 if is_ancestry else 8)
+            valid = valid and args.get("top_k") == (5 if is_ancestry else final_chunk_count)
             valid = valid and args.get("hybrid") == settings.hybrid_search
             valid = valid and args.get("query_chars", 0) > 0
         elif name in {"llm_service.generate_response_with_usage", "llm_service.citation_verifier"}:
@@ -336,6 +336,10 @@ def main() -> None:
     parser.add_argument("--output", default=str(DEFAULT_OUTPUT))
     parser.add_argument("--questions", default="", help="Question ids, e.g. Q1,Q8,Q22")
     parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument(
+        "--final-chunk-count", type=int, default=settings.max_results,
+        help="Number of final document chunks passed to generation; hybrid candidate depth stays fixed",
+    )
     parser.add_argument("--repeats", type=int, default=1, help="Runs per question for self-consistency scoring")
     parser.add_argument("--skip-judge", action="store_true", help="Skip LLM answer/coherence/hallucination judging")
     parser.add_argument("--tag", default="", help="Variant label for comparisons")
@@ -354,6 +358,11 @@ def main() -> None:
         raise SystemExit("No evaluation questions selected.")
     if args.repeats < 1:
         raise SystemExit("--repeats must be at least 1")
+    if args.final_chunk_count < 1 or args.final_chunk_count > settings.retrieval_candidate_k:
+        raise SystemExit(
+            f"--final-chunk-count must be between 1 and RETRIEVAL_CANDIDATE_K "
+            f"({settings.retrieval_candidate_k}) so the candidate pool remains fixed"
+        )
 
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     db = SessionLocal()
@@ -366,7 +375,10 @@ def main() -> None:
                 print(f"[{case['id']} run {repeat}/{args.repeats}] {case['question'][:75]}", flush=True)
                 t0 = time.perf_counter()
                 try:
-                    result = run_research(case["question"], db, include_eval_data=True)
+                    result = run_research(
+                        case["question"], db, include_eval_data=True,
+                        final_chunk_count=args.final_chunk_count,
+                    )
                 except Exception as exc:
                     result = {
                         "status": "error",
@@ -384,6 +396,8 @@ def main() -> None:
                     "record_type": "agent_question",
                     "run_id": run_id,
                     "variant": args.tag or "untagged",
+                    "final_chunk_count": args.final_chunk_count,
+                    "retrieval_candidate_k": settings.retrieval_candidate_k,
                     "question_id": case["id"],
                     "repeat": repeat,
                     "question": case["question"],
@@ -421,7 +435,7 @@ def main() -> None:
                         input_cache_miss_tokens=usage.get("prompt_cache_miss_tokens"),
                     )
                 record.update(_path_metrics(result))
-                record.update(_tool_metrics(result))
+                record.update(_tool_metrics(result, args.final_chunk_count))
 
                 if not args.skip_judge and answer:
                     judged, judge_usage = _judge(case, answer, context)
@@ -498,6 +512,8 @@ def main() -> None:
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "questions": len(cases),
         "attempts": len(records),
+        "final_chunk_count": args.final_chunk_count,
+        "retrieval_candidate_k": settings.retrieval_candidate_k,
         "repeats_per_question": args.repeats,
         "elapsed_seconds": round(time.perf_counter() - started, 2),
         "metrics": {

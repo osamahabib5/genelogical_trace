@@ -165,6 +165,8 @@ SEMANTIC_CHUNKING=false
 # multi-hop/numeric ones, so the default is false (vector-only).
 HYBRID_SEARCH=false
 RRF_K=60
+RETRIEVAL_CANDIDATE_K=20
+MAX_RESULTS=8
 
 # OPENAI_API_KEY=your-openai-api-key
 # OPENAI_EMBEDDING_MODEL=text-embedding-3-small
@@ -336,7 +338,7 @@ Notes:
 - **GET** `/api/queries/documents/{doc_type}` - Get documents by type
 - **GET** `/api/queries/history` - Get query history
 - **POST** `/api/queries/research` - Run the multi-step LangGraph research agent (classify → retrieve → generate → verify → approve), with automatic fallback to the direct RAG path
-- **POST** `/api/queries/research/{thread_id}/approve` - Resume a research run paused at the human-approval gate (`decision=approve|revise`)
+- **POST** `/api/queries/research/{thread_id}/approve?decision=approve|revise` - Resume a run paused for human review. For `revise`, send JSON such as `{"feedback":"Include the specific duties from the cited passage."}`.
 
 ## Usage Examples
 
@@ -450,7 +452,7 @@ Sample 3-question RAGAS run (2023 journal, tag `ragas-3q-v2`): faithfulness 0.84
 
 ## Agentic Research (LangGraph Orchestration)
 
-The optional `/api/queries/research` endpoint runs a stateful, multi-step research agent built with LangGraph, reusing the same services as `/ask`:
+The `/api/queries/research` endpoint runs a stateful, multi-step research agent built with LangGraph, reusing the same services as `/ask`. The React chatbot and the Family Lineage Explorer's **Ask AI for Full Lineage** action use this endpoint. `/api/queries/ask` remains available for direct-RAG callers; retrieval-only search and family-tree lookups remain separate database operations.
 
 ```
 classify → retrieve → generate → verify → approve
@@ -459,17 +461,21 @@ classify → retrieve → generate → verify → approve
 - **classify** — picks the DeepSeek reasoning effort (defaults to `high`) and retrieval approach (`keyword` for simple entity/fact lookups, `similarity` for multi-hop/comparison questions).
 - **retrieve** — embeds the query and follows the selected route: keyword lookup searches matching document text and person names with vector fallback; similarity uses vector search, or hybrid vector + full-text RRF when `HYBRID_SEARCH=true`.
 - **generate** — drafts the answer and enforces a cumulative token budget.
-- **verify** — a second LLM pass checks every footnote citation against the retrieved context.
-- **approve** — human-in-the-loop gate; rejected drafts loop back to `generate`.
+- **verify** — a second LLM pass receives the question, draft answer, and retrieved context, then checks whether answer citations are supported.
+- **approve** — with human approval enabled, LangGraph pauses and the React UI shows the draft, sources, verifier note, and **Approve** / **Request revision** controls. Approval completes the run. A revision requires reviewer feedback; the graph regenerates from the same retrieved context, verifies the new draft, and pauses for another review.
 
 Configuration (`.env`):
 
 ```env
 AGENT_TOKEN_BUDGET=4000            # cumulative completion tokens per run
-REQUIRE_HUMAN_APPROVAL=false       # true = pause for approval before returning
+REQUIRE_HUMAN_APPROVAL=true        # false = auto-approve; true = pause for React UI review
 ```
 
-Runs are checkpointed and keyed by `thread_id`; when approval is enabled, a paused run resumes via `POST /api/queries/research/{thread_id}/approve` with `decision=approve|revise`. If the agent errors, the endpoint falls back to the direct RAG path so callers always get an answer. Every agent run is logged to `rag_summary.json` with per-node timings and tool calls, just like `/ask`.
+The initial `/research` response includes `status: "pending_approval"`, the draft, sources, and a `thread_id`. The UI sends the human decision to `POST /api/queries/research/{thread_id}/approve?decision=approve` or `?decision=revise`; a revision also sends a JSON `feedback` field. Revised drafts are verified and presented for approval again. `REQUIRE_HUMAN_APPROVAL` defaults to `true` in `config.py`; set it to `false` for unattended agent-evaluation runs.
+
+**Checkpoint limitation:** the graph currently uses LangGraph `MemorySaver`, and the pending review card is held in React state. A backend restart loses paused graph state, and a browser refresh loses the UI's pending `thread_id`. For durable production reviews across restarts or multiple backend workers, use a persistent LangGraph checkpointer and persist pending review records in the application.
+
+If the LangGraph request raises an exception, the endpoint falls back to direct RAG; that fallback response does not pause for human approval, and the UI displays a notice. Every agent run is logged to `rag_summary.json` with per-node timings and tool calls, like `/ask`.
 
 ### Agent evaluation
 
@@ -480,6 +486,40 @@ python agent_evaluation.py --limit 3
 python agent_evaluation.py --questions Q1,Q8,Q22 --repeats 3 --tag baseline
 python agent_evaluation.py --skip-judge  # workflow/tool metrics only; no evaluator LLM call
 ```
+
+To compare only the final number of document chunks passed to the LLM, keep
+`HYBRID_SEARCH=true` and the candidate depth fixed (`RETRIEVAL_CANDIDATE_K=20`),
+then run this in Git Bash from the repository root:
+
+```bash
+for k in 4 6 8 10 12; do
+  HYBRID_SEARCH=true RETRIEVAL_CANDIDATE_K=20 python agent_evaluation.py \
+    --limit 10 --final-chunk-count "$k" --tag "final-k$k" || break
+done
+```
+
+Each run records its `final_chunk_count` and fixed `retrieval_candidate_k` in
+`app/backend/agent_evaluation_results.jsonl`. The 5 ancestry records remain
+unchanged; only the document chunks supplied to generation vary.
+
+**Initial context-size sweep (2026-10-25):** the first 10 questions were run
+once at each setting. Candidate depth stayed at 20; ancestry retrieval stayed
+at 5. All workflows completed, but the LLM judge returned unparseable JSON for
+some answers, so answer-score denominators differ. Results are preliminary:
+
+| Final chunks | Scored answers | Mean answer score (0–2) | Goal completion | Mean workflow latency (s) | Mean agent cost / question | Mean judge cost / question |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4  | 10/10 | 1.50 | 0.50 | 15.82 | $0.0048 | $0.0029 |
+| 6  | 9/10  | 1.33 | 0.56 | 19.24 | $0.0038 | $0.0031 |
+| 8  | 10/10 | 1.60 | 0.70 | 18.36 | $0.0038 | $0.0028 |
+| 10 | 8/10  | 1.63 | 0.63 | 18.28 | $0.0044 | $0.0029 |
+| 12 | 9/10  | 1.67 | 0.67 | 18.60 | $0.0044 | $0.0025 |
+
+The 12-chunk setting had the highest mean answer score, while 8 chunks had the
+highest goal-completion rate and a complete judge denominator. This single,
+small run does not establish an optimum; use repeated runs for 8 and 12, then
+validate the selected value on all 23 questions. Per-question traces and each
+run's summary are in `app/backend/agent_evaluation_results.jsonl`.
 
 Results append to `app/backend/agent_evaluation_results.jsonl`. The harness measures workflow task completion, gold-answer goal completion and answer score, expected trajectory/path validity, step efficiency, expected service-call selection and parameter accuracy, tool-use rate, redundant retrieval/embedding calls, answer/evidence coherence, unsupported-claim rate, latency, token use, and estimated agent/judge cost. Repeated runs use pairwise token-set Jaccard as a lightweight self-consistency proxy. The LLM judge evaluates only the final answer against gold answers and retrieved evidence; the system does not collect or score private chain-of-thought. Provider failures returned by `llm_service` as text are marked as failed calls and unsuccessful tasks.
 

@@ -2,6 +2,8 @@
 
 Second-round questions are deeper, scenario-driven, and whiteboard-heavy. These sample answers go one level below the first-round prep: trade-offs with numbers, failure stories, and customer scenarios — all grounded in the Genealogy RAG platform and the companion admin panel.
 
+**Separate role prep:** FullStack Labs Forward Deployed Engineer (Python + AI) assessment questions and sample answers are in [AI_SOLUTIONS_ARCHITECT_INTERVIEW_PREP.md](AI_SOLUTIONS_ARCHITECT_INTERVIEW_PREP.md#fullstack-labs--forward-deployed-engineer-python--ai). The FullStack recruiter’s one-time challenge instructions are summarized there; keep that preparation separate from these company-specific second-round answers.
+
 **Anchor facts you can cite anywhere:**
 - Full RAG stack: FastAPI + React, Supabase PostgreSQL + pgvector (768-dim), DeepSeek LLM with Groq fallback, local Ollama `nomic-embed-text` embeddings.
 - Per-query event log (`rag_summary.json`): per-step timings, token usage, cache hit/miss split, USD cost with DeepSeek peak/off-peak pricing, reasoning mode.
@@ -10,7 +12,7 @@ Second-round questions are deeper, scenario-driven, and whiteboard-heavy. These 
 - Agent orchestration (implemented): LangGraph research agent in `agent_orchestration.py`, exposed at `POST /api/queries/research` — classify → retrieve → generate → verify → approve, with token budget, citation verifier, human-in-the-loop resume, and automatic fallback to direct RAG.
 - Security guardrails (implemented): retrieved context wrapped in escaped `<retrieved_document>` delimiters; static system prompts with a data-plane assertion; `answer_verifier.py` honesty audit on every `/ask` (`VERIFY_ANSWERS=true`); magic-byte upload validation.
 - RAG eval harness (implemented): `rag_evaluation.py` runs the 23-question SOFAFEA eval set through the real pipeline and logs context precision/recall, entity recall, faithfulness, answer relevancy, and rubric scores to `rag_evaluation_results.json`. Two judge layers: hand-rolled LLM judges (default) and the `ragas` library (`--evaluator ragas`) with DeepSeek as judge and local Ollama embeddings.
-- Chunking A/B (measured): heading-aware semantic chunking (`SEMANTIC_CHUNKING`) raised context precision 0.68→0.79 but cut context recall 0.48→0.32 and rubric 1.29→1.14 — the harness proved overlap wasn't the problem, so fixed 1000/100 stays the default.
+- Chunking A/B (measured): in the latest matched 7-question run, fixed-window chunks outperformed heading-aware semantic chunks on context precision (0.811 vs 0.594), context recall (0.829 vs 0.686), entity recall (0.839 vs 0.751), and answer rubric (1.71 vs 1.57). Semantic chunking slightly improved answer similarity/relevancy, but retrieval coverage fell; fixed 1000/100 remains the recommended default pending a larger repeated evaluation.
 - Hybrid retrieval (implemented + measured): `RetrievalService` fuses vector cosine with Postgres full-text search (`tsvector` + GIN, `websearch_to_tsquery` + `ts_rank`) via Reciprocal Rank Fusion (`RRF_K=60`) behind `HYBRID_SEARCH`. Measured on the 23-question set: fixed the exact-name questions (Q13 rubric 0→2, Q10 1→2) and lifted faithfulness 0.856→0.923, but regressed multi-hop/numeric questions (Q11, Q19, Q22) and average rubric 1.609→1.478 — so the default rolled back to vector-only, and the next moves are weighted RRF and query-type gating.
 
 ---
@@ -20,7 +22,7 @@ Second-round questions are deeper, scenario-driven, and whiteboard-heavy. These 
 - **RAG (Retrieval-Augmented Generation)** — a pattern where a retriever first fetches relevant passages from a knowledge base and the generator then answers strictly from those passages, so answers stay grounded and citable instead of relying on the model's parametric memory. *In this project: pgvector cosine search over document chunks + ancestry records feeding DeepSeek, with footnote citations and an answer verifier.*
 - **LangChain** — a framework of building blocks for LLM applications: model wrappers, prompt templates, retrievers, and tools, with the classic `AgentExecutor` loop (thought → action → observation). *In this project: the document-intake agent in `agent_service.py` (quality assessment, cleaning, and storage tools).*
 - **LangGraph** — a graph-based orchestration library built on LangChain that models agent workflows as explicit nodes and edges (state machines), adding checkpointing, branching, retries, and human-in-the-loop interrupts. *In this project: `agent_orchestration.py` — classify → retrieve → generate → verify → approve, resumable by `thread_id`.*
-- **Agentic AI** — AI systems that don't just answer: they reason, plan, choose tools, act, and observe results iteratively toward a goal, wrapped in guardrails and human oversight. *In this project: the LangGraph research agent with a token budget, a verification pass, an honesty verifier on `/ask`, and optional human approval.*
+- **Agentic AI** — AI systems that use models, tools, and workflow state to complete a goal, with guardrails and human oversight. *In this project: the LangGraph research agent has a token budget, verification pass, and a configurable human review pause enabled by default. The React chatbot and lineage summary let researchers approve a draft or request a feedback-guided revision.*
 
 ---
 
@@ -52,28 +54,27 @@ Second-round questions are deeper, scenario-driven, and whiteboard-heavy. These 
 
 **The baseline** — fixed 1,000-char sliding window with 100-char overlap (the shipped default).
 
-**Protocol** — same 7 multi-hop/list questions (Q8–Q11, Q15–Q17), same DeepSeek judges, retrieval scoped to the 2023 journal (`--document-title "2023 Journal SOFAFEA"`), tagged `baseline` vs `semantic` in `rag_evaluation_results.json`.
+**Latest comparison (October 26, 2026)** — the same seven questions (Q8–Q11, Q15–Q17), DeepSeek judge, Ollama embeddings, and 2023 journal document scope were evaluated after each chunking strategy was ingested. The fixed-window run is `20261026-111726` (the result is marked `untagged`; its fixed-batch setup is based on the run context), and the semantic run is `20261026-113513` (`semantic`). Both runs completed all seven questions. Results are in `app/backend/rag_evaluation_results.json`.
 
-**Results:**
+| Metric | Fixed window (1,000/100) | Semantic | Difference / observation |
+|---|---:|---:|---|
+| Context precision | **0.8113** | 0.5944 | Fixed +0.2169 |
+| Retrieval precision@k | **0.5000** | 0.4541 | Fixed +0.0459 |
+| Context recall | **0.8286** | 0.6857 | Fixed +0.1429 |
+| Context entity recall | **0.8393** | 0.7514 | Fixed +0.0879 |
+| Faithfulness | 0.9881 | **0.9870** | Essentially tied |
+| Answer relevancy | 0.8983 | **0.9017** | Essentially tied; semantic +0.0034 |
+| Answer semantic similarity | 0.8353 | **0.8420** | Semantic +0.0067 |
+| Rubric average (0–2) | **1.7143** | 1.5714 | Fixed +0.1429 |
+| Rubric distribution (0 / 1 / 2) | **1 / 0 / 6** | 1 / 1 / 5 | Fixed produced one more 2/2 answer |
+| Elapsed time | 206.46 s | 206.83 s | No meaningful difference in this run |
+| Total evaluation cost | **$0.0480** | $0.0564 | Semantic +17.4%; token usage varies between runs |
 
-| Metric | Fixed window | Semantic | Verdict |
-|---|---|---|---|
-| context_precision | 0.68 | **0.79** | semantic wins (+15%) |
-| retrieval_precision@k | 0.34 | 0.33 | tie |
-| context_recall | **0.48** | 0.32 | fixed wins (−34%) |
-| context_entity_recall | **0.77** | 0.49 | fixed wins |
-| faithfulness | **0.84** | 0.80 | fixed wins |
-| answer relevancy | **0.92** | 0.90 | ≈ tie |
-| answer semantic similarity | **0.84** | 0.82 | ≈ tie |
-| rubric score (avg 0–2) | **1.29** | 1.14 | fixed wins |
-| rubric distribution (0/1/2) | 1/3/3 | 0/6/1 | fixed wins (fewer perfect 2s) |
+**Question-level observations:** Q11 scored 0/2 in both runs and had zero context precision and recall, so it is a retrieval failure shared by both strategies. Semantic chunking also reduced Q15 from 2/2 to 1/2; its context recall fell from 1.0 to 0, and entity recall from 1.0 to 0.3846. Q8–Q10 retained 2/2 rubric scores, although semantic context precision fell on each. Q16 and Q17 scored 2/2 with both strategies. Semantic chunking did not solve the shared multi-hop retrieval gap and was less reliable on the list/ship question.
 
-**Per-question casualties and winners:** Q9 was identical (perfect in both). Q16 *improved* (recall 0→0.25, rubric 0→1). But Q15 collapsed (recall 1.0→0.0, rubric 2→1) and Q17 regressed (recall 1.0→0.63, rubric 2→1) — the list questions lost completeness when the Chart/table content was re-segmented.
+**Trade-off and recommendation:** fixed windows retrieved more expected evidence and yielded the stronger average answer rubric. Semantic chunking had marginally higher answer relevancy and answer/gold similarity, but those small gains did not offset its lower precision, recall, entity coverage, and rubric score. Faithfulness was effectively unchanged, and elapsed times were nearly identical; semantic's total evaluation cost was higher in this run, though cost also depends on model token usage and should be treated as an observation, not a guaranteed chunking cost. Keep fixed 1,000-character chunks with 100-character overlap as the production default. Keep semantic chunking as an opt-in experiment; if revisiting it, test table/list-aware segmentation and controlled overlap across section boundaries, then rerun a larger repeated set before changing the default.
 
-**Verdict: do not ship.** The decision rule was "ship if recall and rubric rise without hurting precision" — they fell. The fixed 1000/100 window stays the default, and `SEMANTIC_CHUNKING` ships as an opt-in experiment for precision-sensitive corpora.
-
-**What the harness taught me:** precision and recall pull in opposite directions when you change chunking — breadcrumbs made retrieved chunks better *labeled* but the re-segmentation hid facts the overlap used to carry. Overlap wasn't the problem, so the next experiments are retrieval-side (a cross-encoder reranker; the hybrid BM25+vector leg has since been implemented), not chunking-side. And the whole decision cost ~30 minutes of eval runs instead of a rewrite — the harness made the experiment falsifiable.
-
+**Caveat:** this is a seven-question comparison, not a full 23-question evaluation. The fixed-window record lacks an explicit tag, and both runs are single runs; the result supports a provisional default, not a statistically conclusive claim. The earlier September 17 A/B results are historical measurements from a separate run and should not be mixed with these October 26 averages.
 ---
 
 ## Hybrid Retrieval: Change Log, Measured A/B, Trade-offs & Decision
@@ -114,6 +115,26 @@ Second-round questions are deeper, scenario-driven, and whiteboard-heavy. These 
 **Final decision & next steps:**
 - Roll the default back to vector-only (`hybrid_search=False` in `config.py`); keep the hybrid path implemented and one env var away for name-heavy corpora.
 - Next experiments, in order: (1) **weighted RRF** — damp the FTS leg (e.g. 0.5×) or require a vector-similarity floor so keyword-only chunks can't hijack ranking; (2) **query-type gating** — apply the FTS leg only when the classifier detects a name/entity query, skip it for multi-hop/numeric/relationship questions; (3) **cross-encoder reranker** over the fused candidates — the next retrieval-side experiment; (4) iterate with `--questions` subsets instead of full 23-question runs.
+
+## Final Context-Size Sweep: How Many Chunks Should Reach the LLM?
+
+**Question:** the hybrid retriever had used the same `top_k` both to limit the vector/full-text candidate lists and to decide how many document chunks entered the prompt. That confounded retrieval depth with prompt context size. I separated these controls so the experiment varies only final context size.
+
+**Implementation and protocol:** the vector and full-text legs each keep a fixed candidate depth of 20, and RRF ranks their union. The system then passes the selected final `k` chunks to the generator. Keyword/vector fallback paths use the same fixed candidate depth and trim to the requested final count. The ancestry-record limit remains 5. I ran the first 10 gold questions once each at final `k` = 4, 6, 8, 10, and 12, using hybrid retrieval and the same model configuration. The evaluator records both `final_chunk_count` and `retrieval_candidate_k` per question and summary. Some questions returned fewer than `k` chunks because fewer candidates were available.
+
+| Final chunks | Judge-scored answers | Mean answer score (0–2) | Goal completion | Mean workflow latency | Mean agent cost / question | Mean judge cost / question |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4  | 10/10 | 1.50 | 50.0% | 15.82 s | $0.0048 | $0.0029 |
+| 6  | 9/10  | 1.33 | 55.6% | 19.24 s | $0.0038 | $0.0031 |
+| 8  | 10/10 | 1.60 | **70.0%** | 18.36 s | $0.0038 | $0.0028 |
+| 10 | 8/10  | 1.63 | 62.5% | 18.28 s | $0.0044 | $0.0029 |
+| 12 | 9/10  | **1.67** | 66.7% | 18.60 s | $0.0044 | $0.0025 |
+
+All 50 agent workflows completed and followed the expected graph path. The judge returned invalid JSON for one answer at `k=6`, two at `k=10`, and one at `k=12`; those answers are excluded from answer-score and goal-completion means. Workflow latency excludes the separate evaluation-judge call. Per-question traces and summary records are in `app/backend/agent_evaluation_results.jsonl` (variants `final-k4` through `final-k12`).
+
+**Observations and trade-offs:** `k=4` was fastest, but had the lowest answer score and goal completion. `k=12` had the highest mean answer score, but did not lead on goal completion and had one unscored judge result. `k=8` had the highest goal-completion rate among the settings and all 10 answers were scored. The measured cost estimates were not monotonic with `k`, so this sample does not show that a larger context necessarily costs more overall; answer length, caching, and provider usage varied. Quality also did not increase monotonically as more chunks were added.
+
+**Recommendation:** use `k=8` as the provisional setting for the next comparison because it balanced answer score, goal completion, and a complete judge denominator. Do not call it the optimum yet: this was one pass over only 10 questions, the model is stochastic, and malformed judge output affected several settings. Repeat `k=8` and `k=12` three times per question, then validate the choice on all 23 questions. Keep candidate depth at 20 and ancestry retrieval at 5 throughout so only final document context size changes. The sweep command is documented in `README.md`.
 
 ---
 
@@ -188,7 +209,7 @@ The additional Q1 repeat also scored 0, so this was not a one-off completion. Q1
 
 ## 5. "Design the multi-agent research workflow you'd build on this platform."
 
-> I built it — `agent_orchestration.py`, a LangGraph state machine exposed as `POST /api/queries/research`. The graph is `classify → retrieve → generate → verify → approve`. Classification chooses reasoning effort and retrieval approach: `keyword` for simple entity/fact queries (extracting a name such as `F. Adam`, then searching document text and person records with vector fallback) and `similarity` for comparison, relationship, and multi-hop questions. Similarity uses vector search, or hybrid vector + full-text RRF when `HYBRID_SEARCH=true`. The chosen route and service calls are logged. `embedding_service` + `RetrievalService` gather up to 8 chunks and 5 person records, `generate_response_with_usage` drafts the answer, and a second LLM pass — the **verifier** — checks every footnote citation against the retrieved context and reports unsupported ones. The **approve** node is a human-in-the-loop gate: with `REQUIRE_HUMAN_APPROVAL=true` the run pauses via LangGraph's `interrupt()` and resumes through `POST /research/{thread_id}/approve` with `approve|revise`, looping rejected drafts back to `generate`. Two guardrails are enforced in code, not prose: a cumulative token budget per run (`AGENT_TOKEN_BUDGET`) that caps runaway agent loops, and an automatic fallback — if the agent errors, the endpoint drops to the direct RAG path so the caller always gets an answer. Runs are checkpointed by `thread_id`, and every node logs its timings and tool calls into `rag_summary.json`, so an agent run is as auditable as a plain query.
+> I built it in `agent_orchestration.py` as a LangGraph state machine exposed at `POST /api/queries/research`: `classify → retrieve → generate → verify → approve`. Classification selects reasoning effort and retrieval route: keyword lookup for simple entity facts, with vector fallback, and similarity retrieval for comparisons, relationships, and multi-hop questions. Similarity uses vector search or hybrid vector + full-text RRF when enabled. Retrieval gathers the configured number of document chunks plus ancestry records; the LLM drafts an answer, and a second LLM pass receives the question, draft, and retrieved context to check citation support. With `REQUIRE_HUMAN_APPROVAL=true`, the graph pauses at `interrupt()` and the React chatbot and lineage AI summary show the draft, sources, verifier note, and **Approve** / **Request revision** buttons. Approve resumes the run. Request revision requires a reviewer note, adds it to the next generation request, re-verifies the new draft, and pauses for another decision. The UI calls `POST /api/queries/research/{thread_id}/approve?decision=approve|revise`; revision requests include JSON feedback. The graph has a cumulative token budget and the API falls back to direct RAG if the graph raises an exception; that fallback does not pause for review. The checkpointer is currently `MemorySaver`, so pending graph state is lost on backend restart, and the UI review card is lost on browser refresh. Node timings and tool calls are logged to `rag_summary.json`.
 
 ## 6. Whiteboard: "A state archive wants this for 1M+ records, multiple research groups, strict privacy. Design it."
 
@@ -303,11 +324,11 @@ The additional Q1 repeat also scored 0, so this was not a one-off completion. Q1
 
 7. **"A customer runs SAP or Coupa. How would you integrate with their ERP?"**
 
-> Treat the ERP as the system of record and integrate at the data plane. First, read-only connectors — their APIs, webhooks, or file feeds — to pull vendors, contracts, and pricing into the agent's context; never a copied database that drifts out of sync. Then map their schema once and reuse it. For writes — creating a purchase order or triggering an approval — every action sits behind a human-in-the-loop gate. That's exactly how my research agent works today: it drafts and verifies, and with `REQUIRE_HUMAN_APPROVAL=true` it pauses and waits for a human decision before anything executes. On top of that: SSO and role-based access, plus a tamper-proof audit trail, because in procurement every action needs to answer "who did what, when, and why."
+> Treat the ERP as the system of record and integrate through its supported APIs, webhooks, or feeds. Pull the minimum vendor, contract, and pricing data needed, then map its schema. For writes—creating a purchase order or triggering an approval—I would add a separate authorization and human-confirmation gate. In my research project, the existing gate reviews the generated answer: with `REQUIRE_HUMAN_APPROVAL=true`, the graph pauses and a researcher approves it or requests a revision. That demonstrates the review pattern, but it does not currently gate ERP actions. I would also add SSO, role-based access, and an audit trail for who did what and when.
 
 8. **"How would you build an agent that negotiates with a vendor without burning money?"**
 
-> Three guardrails, and I've already enforced all three in code. One: a cumulative token budget per run, so the agent physically cannot loop forever. Two: a fixed acyclic workflow — classify, retrieve, generate, verify, approve — with a single optional revision loop that's gated by human approval, so runaway behavior is structurally impossible. Three: per-node logging of every tool call, timing, and token cost, so an agent run is as auditable as a normal query. Negotiation is just another node in that graph — but the commit action, actually sending the counter-offer, is always the human-approved step. And if the agent errors, it falls back to a simpler direct path, so the customer always gets a result.
+> Three guardrails: a cumulative token budget per run; a fixed workflow with a bounded, human-triggered revision cycle; and per-node logging of tool calls, timings, and token usage. In this project, the human gate approves or requests a revision to the research answer; it does not approve external business actions such as sending a counter-offer. Any such write action would need its own authorization and confirmation step. If the graph raises an exception, the API falls back to direct RAG, which does not pause for review, so the UI identifies that fallback.
 
 9. **"How do you move from discovery to production quickly?"**
 
@@ -335,3 +356,58 @@ The additional Q1 repeat also scored 0, so this was not a one-off completion. Q1
 - How are innovation-partner engagements scoped, and who owns the success criteria?
 - What's the hardest integration you've hit with a customer's ERP, and how did the team solve it?
 - How do you decide between building a capability into the core platform vs. as a one-off customer deployment?
+
+---
+
+## FullStack Forward Deployed Engineer (Python + AI): Technical Assessment Preparation
+
+The exact technical challenge prompt was not included with the recruiter email. The questions below are practice scenarios inferred from the job description, not predictions of the assessment. The actual Notion challenge instructions take precedence.
+
+### 1. A client says, “We need an AI agent to handle this workflow.” How do you start?
+
+> I’d treat “we need an agent” as a hypothesis. I’d clarify the business outcome, how the process works today, where decisions and exceptions occur, what data and systems are involved, and what constraints apply. I’d establish a baseline and measurable success criteria. Then I’d decide whether the best intervention is workflow automation, traditional software, RAG, or an agent. I’d document the scope and trade-offs before building.
+
+### 2. How would you design a RAG assistant for a client’s documents?
+
+> I’d first assess the data: sources, formats, access permissions, quality, update frequency, and suitability for retrieval. I’d build ingestion to extract and normalize content, preserve useful metadata and citations, chunk it, create embeddings, and store chunks with access controls. At query time, I’d retrieve relevant evidence, optionally combine lexical and vector search, and generate an answer constrained to that evidence. I’d include citations, a refusal or escalation path when evidence is insufficient, and an evaluation set to measure retrieval and answer quality.
+
+### 3. How would you decide on chunking and retrieval strategies?
+
+> I’d test them on representative questions and expected sources rather than choose by intuition. In my genealogy project, I compared fixed 1,000-character chunks with 100-character overlap against heading-aware semantic chunks on seven questions. In the latest comparison, fixed chunks had higher context recall (0.83 vs. 0.69) and average answer rubric score (1.71 vs. 1.57). Semantic chunking had slightly higher answer similarity and relevancy, but retrieved less of the expected evidence. It was a small, single-run comparison, so I kept fixed chunks as the provisional default and would validate on a larger, repeated set.
+
+### 4. How do you know whether an AI solution is working?
+
+> I’d define success from the user’s task and measure retrieval, answer, and operational behavior separately. For RAG, I’d track context precision and recall, faithfulness, answer relevancy, answer quality against a rubric, citations, latency, and cost. For an agent, I’d also track task completion, workflow-path validity, step efficiency, tool selection and parameter accuracy, redundant calls, and failure rates. I’d use a fixed evaluation set, inspect per-question failures, and avoid treating an aggregate score as proof if the sample is small or judge outputs fail.
+
+### 5. How would you make an agent’s tool use reliable?
+
+> I’d give tools narrow permissions and explicit input and output schemas. I’d validate arguments before execution, set limits on iterations and time, and make actions that change external state idempotent. I’d handle timeouts by checking action status before retrying, and escalate to a person when the result is uncertain or outside the agent’s scope. I’d log the tool, inputs, outcome, and duration so failures are diagnosable.
+
+### 6. How would you protect a RAG system from prompt injection in retrieved documents?
+
+> I’d treat retrieved documents as untrusted data. In my project, retrieved text is wrapped in explicit document delimiters, and angle brackets in the content are escaped so a document cannot forge a closing delimiter. The system instructions tell the model to treat that content as evidence, not instructions. I’d also test malicious examples and verify that unsupported claims are rejected. These measures reduce risk, but I’d still use least privilege and avoid giving the model tools it doesn’t need.
+
+### 7. A model update improves one metric but lowers another. How do you decide whether to ship it?
+
+> I’d first identify which user outcomes the metrics represent and whether the change meets pre-agreed release thresholds. I’d examine per-question regressions, especially on high-risk cases, and repeat the evaluation to check stability. If the change is promising but uncertain, I’d run it in shadow or with a limited rollout, monitor production behavior, and retain a rollback path. I’d document the decision and evidence in an architecture decision record.
+
+### 8. How would you scale an AI service to one million requests per customer?
+
+> I’d clarify the time period, peak rate, concurrency, workload mix, and latency and availability targets first. One million per day averages about 12 requests per second, but peak bursts and multi-turn conversations determine capacity. I’d use stateless API services, tenant-level quotas and isolation, bounded agent workflows, and queues for long-running tasks. I’d load-test model and tool capacity, add backpressure and graceful fallbacks, and monitor p95/p99 latency, error rates, queue depth, token usage, and cost.
+
+### 9. What would you test in a Python service that calls a customer API?
+
+> I’d test request and response schemas, authentication and permission boundaries, successful and failed responses, timeouts, retries, and duplicate requests. For state-changing calls, I’d use an idempotency key if the API supports it and verify the result before retrying an ambiguous timeout. I’d mock the external service for unit tests, use a sandbox for integration tests, and include end-to-end acceptance cases for the customer’s workflow.
+
+### 10. How would you move an AI feature safely into production?
+
+> I’d version the code, prompts, model settings, and retrieval configuration so an evaluation result is reproducible. I’d run unit and integration tests, then a golden-set evaluation in CI with thresholds for retrieval quality, faithfulness, and critical failure cases. I’d block release on meaningful regressions, deploy gradually, and monitor latency, cost, tool failures, quality signals, and drift. I’d also document ownership and give the client’s team runbooks and training for day-two operations.
+
+### Recruiter’s technical-challenge requirements
+
+- Read the entire Notion challenge document before recording and follow its steps in order; its requirements take precedence over this practice material.
+- Prepare beforehand, but during the assessment work independently: the recruiter says not to use notes, a second screen, or outside help during the recording.
+- Record the challenge as one continuous video, keep the system clock visible, and explain decisions while working.
+- Run the requested tests and include every requested file, documentation item, and deliverable in the ZIP.
+- Stay within the challenge time limit; the recruiter warns that exceeding the maximum can result in rejection.
+
