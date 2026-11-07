@@ -74,15 +74,41 @@ def extract_keywords(query: str) -> Optional[str]:
 
 
 SMALL_TALK_PATTERNS = [
-    r"\b(hi|hello|hey|hiya|howdy|yo)\b",
-    r"\bhow are you",
-    r"\bwhat('s| is) (your|my) name",
-    r"\bwho am i\b",
-    r"\bthank(s| you)\b",
-    r"\bgood (morning|afternoon|evening)\b",
-    r"\b(bye|goodbye|see you)\b",
-    r"\bwhat can you do\b",
+    r"^(hi|hello|hey|hiya|howdy|yo)( there)?[.! ]*$",
+    r"^(?:(hi|hello|hey)[, ]+)?how are you( doing)?[.!? ]*$",
+    r"^(hi|hello|hey)[, ]+how('s| is) it going[.!? ]*$",
+    r"^what('s| is) (your|my) name[.!? ]*$",
+    r"^who am i[.!? ]*$",
+    r"^(thanks|thank you)[.! ]*$",
+    r"^good (morning|afternoon|evening)[.! ]*$",
+    r"^(bye|goodbye|see you)[.! ]*$",
+    r"^what can you do[.!? ]*$",
 ]
+
+# Clear non-archive intents that can be answered with one short LLM call.
+# Ambiguous questions are kept on the research path so legitimate questions
+# about unfamiliar uploaded material are not accidentally discarded.
+OFF_TOPIC_PATTERNS = [
+    r"\b(weather|forecast|temperature today)\b",
+    r"\b(recipe|recipes|cook|cooking|bake|ingredients)\b",
+    r"\b(nba|nfl|mlb|nhl|soccer|football scores?|sports scores?|playoffs?)\b",
+    r"\b(stock price|stock market|crypto(currency)?|bitcoin|investment advice)\b",
+    r"\b(write|draft) (me )?(an? )?(email|cover letter|resume|linkedin message)\b",
+    r"\b(python|javascript|typescript|programming|debug (my )?code|write code|"
+    r"fastapi|kubernetes|docker|azure|postgresql|sql query|gin index|langgraph)\b",
+    r"\b(flight|hotel|vacation|travel itinerary|restaurant recommendation)\b",
+    r"\b(medical advice|diagnose my|symptoms of|treatment for)\b",
+    r"\b(current news|latest news|today's news|president of|election results)\b",
+]
+
+ARCHIVE_SCOPE_HINTS = re.compile(
+    r"\b(genealog\w*|ancestr\w*|ancestor\w*|lineage|family tree|"
+    r"african american|civil war|historical record\w*|archive\w*|"
+    r"document\w*|uploaded|source\w*|footnote\w*|citation\w*|"
+    r"journal\w*|article\w*|ledger\w*|military service|census|"
+    r"enslav\w*|descendant\w*|birth record\w*|death record\w*)\b",
+    re.IGNORECASE,
+)
 
 # Minimum similarity for a retrieved chunk to be considered relevant enough
 # to show as a source.
@@ -100,6 +126,22 @@ def is_small_talk(query: str) -> bool:
     """True for greetings and other off-topic chit-chat."""
     q = query.lower().strip()
     return any(re.search(pattern, q) for pattern in SMALL_TALK_PATTERNS)
+
+
+def should_bypass_research(query: str) -> bool:
+    """Skip retrieval/verification/review for greetings and obvious off-topic asks."""
+    if is_small_talk(query):
+        return True
+    if ARCHIVE_SCOPE_HINTS.search(query):
+        return False
+    q = query.lower().strip()
+    return any(re.search(pattern, q) for pattern in OFF_TOPIC_PATTERNS)
+
+
+OUT_OF_SCOPE_REPLY_PROMPT = """You are a brief, courteous assistant for an African American genealogy and historical-document research application.
+If the user is greeting you or making small talk, respond naturally in one short sentence, then invite a question about genealogy or uploaded documents.
+For any other unrelated request, do not answer its factual or technical content. Briefly explain that you can help with African American genealogy and the uploaded documents, then invite a relevant question.
+Keep the response to one or two short sentences. Do not claim to have searched documents."""
 
 
 @router.post("/search")
@@ -381,6 +423,53 @@ def research_agent(request: AskRequest, db: Session = Depends(get_db)):
     """
     query = request.query
     start_time = time.time()
+
+    if should_bypass_research(query):
+        # Save the costly retrieval, citation-verifier, and human-review stages
+        # for genealogy/document questions. A single short, non-reasoning LLM
+        # completion handles greetings and clearly unrelated requests.
+        with rag_event_context("query", query_text=query) as event:
+            with step_timer(event, "intent gate: bypass research workflow"):
+                pass
+            with step_timer(event, "brief out-of-scope response") as llm_step:
+                response, usage = llm_service.generate_response_with_usage(
+                    query,
+                    [],
+                    system_prompt=OUT_OF_SCOPE_REPLY_PROMPT,
+                    thinking_mode=False,
+                    reasoning_mode="low",
+                )
+            event["api_calls_made"].append(f"llm ({settings.llm_provider})")
+            event["final_response"] = response
+            event["reasoning_mode"] = getattr(
+                llm_service, "last_reasoning_mode", "low"
+            )
+            event["input_tokens"] = (usage or {}).get("prompt_tokens")
+            event["output_tokens"] = (usage or {}).get("completion_tokens")
+            event["input_cache_hit_tokens"] = (usage or {}).get("prompt_cache_hit_tokens")
+            event["input_cache_miss_tokens"] = (usage or {}).get("prompt_cache_miss_tokens")
+            event["estimated_cost_usd"] = estimate_llm_cost(
+                provider=settings.llm_provider,
+                model=llm_service.get_active_model_name(),
+                input_tokens=event["input_tokens"],
+                output_tokens=event["output_tokens"],
+                input_cache_hit_tokens=event["input_cache_hit_tokens"],
+                input_cache_miss_tokens=event["input_cache_miss_tokens"],
+            )
+            event["response_time_seconds"] = llm_step["seconds"]
+
+        logger.info("Research workflow bypassed for greeting/off-topic query")
+        return {
+            "query": query,
+            "response": response,
+            "status": "complete",
+            "agent": False,
+            "research_bypassed": True,
+            "bypass_reason": "greeting_or_off_topic",
+            "reasoning_mode": getattr(llm_service, "last_reasoning_mode", "low"),
+            "sources": [],
+            "response_time_seconds": round(time.time() - start_time, 2),
+        }
 
     print(f"\n=== LANGGRAPH RESEARCH RUN ===\nquery: {query}", flush=True)
 

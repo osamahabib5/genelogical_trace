@@ -141,7 +141,7 @@ def node_classify(state: ResearchState, config: RunnableConfig) -> ResearchState
     """Classify reasoning effort and choose an appropriate retrieval approach."""
     t0 = time.perf_counter()
     mode = rule_based_classify(state["query"])
-    state["mode"] = (mode or ReasoningMode.HIGH).value
+    state["mode"] = (mode or ReasoningMode.LOW).value
     state["retrieval_approach"] = classify_retrieval_approach(state["query"])
     target = extract_keyword_target(state["query"])
     if target:
@@ -276,7 +276,9 @@ def node_generate(state: ResearchState, config: RunnableConfig) -> ResearchState
         "llm_service.generate_response_with_usage",
         {"context_count": len(state["context"]), "query_chars": len(generation_query)},
         lambda: llm_service.generate_response_with_usage(
-            generation_query, state["context"]
+            generation_query,
+            state["context"],
+            reasoning_mode=state.get("mode", ReasoningMode.LOW.value),
         ),
         lambda output: {"answer_chars": len(output[0] or ""), "usage": output[1] or {}},
         node="generate",
@@ -320,6 +322,7 @@ def node_verify(state: ResearchState, config: RunnableConfig) -> ResearchState:
                 verification_input,
                 state["context"],
                 system_prompt=VERIFY_PROMPT,
+                reasoning_mode=ReasoningMode.LOW.value,
             ),
             lambda output: {"verdict_chars": len(output[0] or ""), "usage": output[1] or {}},
             node="verify",

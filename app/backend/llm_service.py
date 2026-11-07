@@ -28,25 +28,34 @@ class ReasoningMode(str, Enum):
     MAX = "max"
 
 
-# Rule-based query classification. Rules are checked in priority order:
-# comparison / multi-step patterns win over simple factoid patterns so a
-# query like "what is the difference between X and Y" is HIGH, not LOW.
+# Rule-based query classification. Rules are checked in priority order.
+# LOW is the deliberate default: most conversational turns and direct questions
+# do not benefit from paying for extended reasoning. HIGH/MAX are reserved for
+# explicit analysis, comparison, and multi-hop work.
 RULES = [
-    (r"\b(compare|difference|vs|versus|contrast)\b", ReasoningMode.HIGH),
+    # Reserve MAX for synthesis across several sources/steps or explicit
+    # planning. A simple request to search or explain something is not enough.
     (
-        r"\b(you said|earlier|what did you mean|last time|how does .* relate|"
-        r"connect|between .* and|search|browse|fetch|calculate|email|send)\b",
+        r"\b(trace .* across|comprehensive analysis|multi[- ]hop|"
+        r"develop (?:a |an )?(?:plan|strategy)|step[- ]by[- ]step plan|"
+        r"synthesize .* sources|reconcile .* evidence)\b",
         ReasoningMode.MAX,
     ),
-    (r"\b(what is|who is|define|when did)\b", ReasoningMode.LOW),
+    (
+        r"\b(compare|comparison|difference|differences|vs|versus|contrast|"
+        r"analy[sz]e|analysis|evaluate|assess|why|what evidence|how are .* connected|"
+        r"how .* relate|relationship between|connect .* and|across .* generations|"
+        r"list all|identify all|multiple steps|trade[- ]offs?)\b",
+        ReasoningMode.HIGH,
+    ),
 ]
 
 
 def rule_based_classify(query: str) -> Optional[ReasoningMode]:
     """Classify a query into a DeepSeek reasoning-effort level.
 
-    Returns None when no rule matches; callers should fall back to
-    ReasoningMode.LOW (cheap, fast default).
+    Returns None when no explicit complexity rule matches; callers should use
+    ReasoningMode.LOW (the cheap, fast default).
     """
     q = query.lower()
     for pattern, mode in RULES:
@@ -114,6 +123,7 @@ class LLMService:
         context: List[Dict],
         system_prompt: Optional[str] = None,
         thinking_mode: Optional[bool] = None,
+        reasoning_mode: Optional[str] = None,
     ) -> Tuple[str, Dict[str, int]]:
         """Generate a response and return (content, token_usage).
 
@@ -121,7 +131,8 @@ class LLMService:
         when the provider reports usage; otherwise it is an empty dict.
 
         `thinking_mode=False` disables DeepSeek reasoning for this request;
-        `None` preserves the provider's normal behavior.
+        `reasoning_mode` can pass the query classifier's selected effort so
+        graph telemetry and the actual DeepSeek request use the same value.
         """
         if not system_prompt:
             system_prompt = self._get_default_system_prompt()
@@ -147,6 +158,7 @@ class LLMService:
                 return self._call_deepseek(
                     query, system_prompt, user_message,
                     thinking_mode=thinking_mode,
+                    reasoning_mode=reasoning_mode,
                 )
             elif self.provider == "groq":
                 return self._call_groq(system_prompt, user_message)
@@ -237,6 +249,7 @@ class LLMService:
         system_prompt: str,
         user_message: str,
         thinking_mode: Optional[bool] = None,
+        reasoning_mode: Optional[str] = None,
     ) -> Tuple[str, Dict[str, int]]:
         """Call the DeepSeek API (OpenAI-compatible) with classified thinking.
 
@@ -273,7 +286,9 @@ class LLMService:
             )
 
         # No rule match falls back to LOW — the cheap, fast default.
-        mode = rule_based_classify(query) or ReasoningMode.LOW
+        mode = ReasoningMode(reasoning_mode) if reasoning_mode else (
+            rule_based_classify(query) or ReasoningMode.LOW
+        )
         self.last_reasoning_mode = mode.value
         logger.info("DeepSeek reasoning mode for query: %s", mode.value)
 

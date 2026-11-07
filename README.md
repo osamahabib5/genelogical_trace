@@ -238,7 +238,7 @@ response = client.chat.completions.create(
 print(response.choices[0].message.content)
 ```
 
-The backend classifies each question and picks the DeepSeek reasoning effort automatically: `low` for simple factoid questions ("who is…", "when did…"), `high` for comparisons, and `max` for multi-step research questions ("search", "connect", "between … and"). Unmatched questions default to `low` for speed and lower cost. Thinking mode stays enabled; the rules live in `rule_based_classify()` in `llm_service.py`.
+The backend classifies each question and picks the DeepSeek reasoning effort automatically: `low` for greetings, ordinary conversation, and direct questions; `high` for explicit comparisons, analysis, and multi-hop questions; and `max` for complex synthesis or planning. Unmatched questions default to `low` for speed and lower cost. LangGraph passes its selected mode directly to generation, and its citation-verification pass uses `low`. Thinking mode stays enabled; the rules live in `rule_based_classify()` in `llm_service.py`.
 
 The LangGraph research workflow also classifies the **retrieval approach**. Simple entity/fact questions (for example, "What is F. Adam's mother's name?") use a keyword lookup: the classifier extracts the named entity, searches matching document text and person records, and falls back to vector similarity where needed. Comparison, relationship, and multi-step questions use similarity retrieval so related evidence is not excluded by exact keyword filtering. If `HYBRID_SEARCH=true`, the similarity route uses the existing vector + full-text RRF path; otherwise it uses vector search. The choice and extracted keyword are stored in workflow state and logged with retrieval calls. This routing is implemented by `classify_retrieval_approach()` and `extract_keyword_target()` in `llm_service.py`, then applied by `node_retrieve()` in `agent_orchestration.py`.
 
@@ -454,11 +454,13 @@ Sample 3-question RAGAS run (2023 journal, tag `ragas-3q-v2`): faithfulness 0.84
 
 The `/api/queries/research` endpoint runs a stateful, multi-step research agent built with LangGraph, reusing the same services as `/ask`. The React chatbot and the Family Lineage Explorer's **Ask AI for Full Lineage** action use this endpoint. `/api/queries/ask` remains available for direct-RAG callers; retrieval-only search and family-tree lookups remain separate database operations.
 
+Before starting LangGraph, `/research` applies a lightweight rule-based intent gate. Standalone greetings and clearly unrelated requests receive one short LLM reply with reasoning disabled; they skip the graph, embeddings, retrieval, citation verifier, and human-review pause. The gate recognizes common unrelated topics (for example weather, sports, coding, travel, and recipes). Ambiguous questions remain on the research path so questions about unfamiliar uploaded documents are not silently discarded. The response has no document sources and includes `research_bypassed: true`.
+
 ```
 classify → retrieve → generate → verify → approve
 ```
 
-- **classify** — picks the DeepSeek reasoning effort (defaults to `high`) and retrieval approach (`keyword` for simple entity/fact lookups, `similarity` for multi-hop/comparison questions).
+- **classify** — defaults to low DeepSeek reasoning effort for greetings and ordinary/direct questions; explicit comparison, analysis, and multi-hop patterns use high, while complex synthesis/planning patterns use max. It also selects retrieval approach (`keyword` for simple entity/fact lookups, `similarity` for multi-hop/comparison questions).
 - **retrieve** — embeds the query and follows the selected route: keyword lookup searches matching document text and person names with vector fallback; similarity uses vector search, or hybrid vector + full-text RRF when `HYBRID_SEARCH=true`.
 - **generate** — drafts the answer and enforces a cumulative token budget.
 - **verify** — a second LLM pass receives the question, draft answer, and retrieved context, then checks whether answer citations are supported.

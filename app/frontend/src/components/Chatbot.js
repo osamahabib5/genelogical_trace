@@ -59,7 +59,9 @@ function Chatbot({ apiUrl }) {
               note: response.data.verification_note
             }
           : null,
-        workflowNotice: response.data.agent === false
+        workflowNotice: response.data.research_bypassed
+          ? null
+          : response.data.agent === false
           ? 'The agent workflow fell back to direct RAG; human review was not triggered.'
           : null
       };
