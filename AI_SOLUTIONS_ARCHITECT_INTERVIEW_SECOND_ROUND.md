@@ -314,7 +314,7 @@ The additional Q1 repeat also scored 0, so this was not a one-off completion. Q1
 
 4. **"Tell me about a time something failed in production."**
 
-> DeepSeek's reasoning tokens count against the completion allowance, so a reasoning-heavy call could return an empty visible answer or take much longer. The LangGraph workflow now starts on-topic questions with low reasoning. If that generation is empty/failed, or its citation verifier rejects the answer or returns malformed output, the graph can escalate once to high reasoning using the same retrieved context. Verifier errors do not trigger escalation. I record each attempt's mode, latency, tokens, cost, and escalation reason; the evaluation compares low-first success and high-effort recovery instead of assuming that escalation improves outcomes. Per-call limits remain separate from cumulative agent-token accounting.
+> DeepSeek's reasoning tokens count against the completion allowance, so a reasoning-heavy call could return an empty visible answer or take much longer. The LangGraph workflow starts on-topic questions with low reasoning. If that generation is empty/failed, or its citation verifier rejects the answer or returns malformed output, a dedicated escalation node commits one high-reasoning attempt using the same retrieved context. Routing functions only inspect graph state; this prevents repeating escalation because of an unpersisted mutation. Verifier errors do not trigger escalation. I record each attempt's mode, latency, tokens, cost, and escalation reason, then evaluate low-first success and high-effort recovery rather than assuming escalation improves outcomes.
 
 5. **"How do you make an LLM feature reliable enough for an enterprise customer?"**
 

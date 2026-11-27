@@ -37,7 +37,7 @@ from llm_service import (
 
 logger = logging.getLogger(__name__)
 
-TOTAL_STEPS = 5
+TOTAL_STEPS = 6  # escalation is conditional; normal runs still use five nodes
 
 
 def _console(step: int, name: str, detail: str) -> None:
@@ -53,7 +53,9 @@ class ResearchState(TypedDict, total=False):
     generation_policy: Dict[str, Any]
     generation_attempts: List[Dict[str, Any]]
     escalation_used: bool
+    escalation_committed: bool
     escalation_reason: str
+    pending_escalation_reason: str
     retrieval_approach: str   # keyword | similarity
     retrieval_keyword: str
     context: List[Dict[str, Any]]
@@ -362,6 +364,18 @@ def node_generate(state: ResearchState, config: RunnableConfig) -> ResearchState
     state["answer"] = answer
     attempt_usage = usage or {}
     attempt_error = (answer or "").startswith("Error generating response:")
+    if (
+        (not (answer or "").strip() or attempt_error)
+        and selected_mode == ReasoningMode.LOW.value
+        and settings.agent_high_reasoning_escalation
+        and not state.get("escalation_used")
+    ):
+        state["pending_escalation_reason"] = "low_generation_empty_or_error"
+    elif not (answer or "").strip() or attempt_error:
+        state["answer"] = "I couldn't verify a reliable answer from the available documents. Please try again or consult the source records directly."
+        state["verified"] = False
+        state["verification_status"] = "generation_failed"
+        state["verification_note"] = "high-reasoning generation produced no usable answer"
     state.setdefault("generation_attempts", []).append({
         "attempt": attempt_number,
         "reasoning_mode": selected_mode,
@@ -434,6 +448,13 @@ def node_verify(state: ResearchState, config: RunnableConfig) -> ResearchState:
         state["verified"] = parsed["verified"]
         state["verification_status"] = parsed["status"]
         state["verification_note"] = parsed["reason"]
+        if (
+            parsed["status"] in {"unsupported", "malformed"}
+            and state.get("mode") == ReasoningMode.LOW.value
+            and settings.agent_high_reasoning_escalation
+            and not state.get("escalation_used")
+        ):
+            state["pending_escalation_reason"] = f"low_verifier_{parsed['status']}"
         # Add the semantic verifier result beside the service-call status, so
         # evaluation distinguishes a successful API call from a valid verdict.
         for call in reversed(state.get("call_log", [])):
@@ -501,41 +522,50 @@ def node_approve(state: ResearchState, config: RunnableConfig) -> ResearchState:
     return state
 
 
-def _request_high_escalation(state: ResearchState, reason: str) -> bool:
-    if (
-        not settings.agent_high_reasoning_escalation
-        or state.get("escalation_used")
-        or state.get("mode") != ReasoningMode.LOW.value
-    ):
-        return False
-    state["escalation_used"] = True
-    state["escalation_reason"] = reason
-    state["mode"] = ReasoningMode.HIGH.value
-    logger.info("Escalating research generation to high reasoning: %s", reason)
-    return True
-
-
 def route_after_generate(state: ResearchState) -> str:
-    """Retry once at high effort if the initial low-effort call failed."""
+    """Choose the next node from state already committed by generation."""
     answer = (state.get("answer") or "").strip()
     failed = not answer or answer.startswith("Error generating response:")
-    if failed and _request_high_escalation(state, "low_generation_empty_or_error"):
-        return "generate"
+    if state.get("pending_escalation_reason"):
+        return "escalate"
     if failed and state.get("mode") == ReasoningMode.HIGH.value:
-        state["answer"] = "I couldn't verify a reliable answer from the available documents. Please try again or consult the source records directly."
-        state["verified"] = False
-        state["verification_status"] = "generation_failed"
-        state["verification_note"] = "high-reasoning generation produced no usable answer"
+        return "approve"
+    if failed:
         return "approve"
     return "verify"
 
 
 def route_after_verify(state: ResearchState) -> str:
-    """Escalate once when low-effort citations are rejected or malformed."""
-    if state.get("verification_status") in {"unsupported", "malformed"}:
-        if _request_high_escalation(state, f"low_verifier_{state['verification_status']}"):
-            return "generate"
-    return "approve"
+    """Route a persisted escalation request through its state-update node."""
+    return "escalate" if state.get("pending_escalation_reason") else "approve"
+
+
+def node_escalate(state: ResearchState, config: RunnableConfig) -> ResearchState:
+    """Commit the one allowed escalation as a normal graph state update."""
+    t0 = time.perf_counter()
+    reason = state.get("pending_escalation_reason")
+    if settings.agent_high_reasoning_escalation and not state.get("escalation_used"):
+        state["escalation_used"] = True
+        state["escalation_committed"] = True
+        state["escalation_reason"] = reason or "unspecified_low_effort_failure"
+        state["mode"] = ReasoningMode.HIGH.value
+        logger.info("Escalating research generation to high reasoning: %s", state["escalation_reason"])
+    else:
+        # Defensive terminal condition: routing should never send a used or
+        # disabled escalation here; don't allow a graph cycle if it does.
+        state["pending_escalation_reason"] = ""
+        state["escalation_committed"] = False
+        state["verification_status"] = "escalation_unavailable"
+        state["verification_note"] = "High-reasoning escalation was already used or disabled."
+    state["pending_escalation_reason"] = ""
+    _record(state, "agent:escalate", t0)
+    _console(3, "escalate", f"using high reasoning once; reason: {state.get('escalation_reason')}")
+    return state
+
+
+def route_after_escalate(state: ResearchState) -> str:
+    """Only continue when the escalation node committed the high-mode state."""
+    return "generate" if state.get("escalation_committed") else "approve"
 
 
 def route_after_approve(state: ResearchState) -> str:
@@ -548,16 +578,21 @@ _graph.add_node("classify", node_classify)
 _graph.add_node("retrieve", node_retrieve)
 _graph.add_node("generate", node_generate)
 _graph.add_node("verify", node_verify)
+_graph.add_node("escalate", node_escalate)
 _graph.add_node("approve", node_approve)
 _graph.add_edge(START, "classify")
 _graph.add_edge("classify", "retrieve")
 _graph.add_edge("retrieve", "generate")
 _graph.add_conditional_edges(
     "generate", route_after_generate,
-    {"generate": "generate", "verify": "verify"},
+    {"escalate": "escalate", "verify": "verify", "approve": "approve"},
 )
 _graph.add_conditional_edges(
     "verify", route_after_verify,
+    {"escalate": "escalate", "approve": "approve"},
+)
+_graph.add_conditional_edges(
+    "escalate", route_after_escalate,
     {"generate": "generate", "approve": "approve"},
 )
 _graph.add_conditional_edges(

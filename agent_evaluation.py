@@ -180,16 +180,19 @@ def _path_metrics(result: Dict[str, Any]) -> Dict[str, Any]:
     escalation_reason = result.get("escalation_reason")
     if escalation_reason == "low_generation_empty_or_error":
         if result.get("verification_status") == "generation_failed":
-            expected.extend(["generate", "approve"])
+            expected.extend(["escalate", "generate", "approve"])
         else:
-            expected.extend(["generate", "verify", "approve"])
+            expected.extend(["escalate", "generate", "verify", "approve"])
     elif escalation_reason:
         if result.get("verification_status") == "generation_failed":
-            expected.extend(["verify", "generate", "approve"])
+            expected.extend(["verify", "escalate", "generate", "approve"])
         else:
-            expected.extend(["verify", "generate", "verify", "approve"])
+            expected.extend(["verify", "escalate", "generate", "verify", "approve"])
     else:
-        expected.extend(["verify", "approve"])
+        expected.extend(
+            ["approve"] if result.get("verification_status") == "generation_failed"
+            else ["verify", "approve"]
+        )
     # Human revisions may append a bounded-by-human generate/verify/approve
     # cycle; reflect the actual recorded decisions when present.
     for approval in approvals[1:]:
@@ -198,10 +201,10 @@ def _path_metrics(result: Dict[str, Any]) -> Dict[str, Any]:
         else:
             break
 
-    known = {"classify", "retrieve", "generate", "verify", "approve"}
+    known = {"classify", "retrieve", "generate", "verify", "escalate", "approve"}
     valid = bool(nodes) and all(node in known for node in nodes)
     valid = valid and nodes[:2] == ["classify", "retrieve"]
-    valid = valid and len(nodes) >= 4 and nodes[2:4] == ["generate", "verify"]
+    valid = valid and len(nodes) >= 3 and nodes[2] == "generate"
     # Check every transition, including the intentional revise loop.
     for idx, node in enumerate(nodes):
         if idx == 0:
@@ -210,8 +213,9 @@ def _path_metrics(result: Dict[str, Any]) -> Dict[str, Any]:
         allowed = {
             "classify": {"retrieve"},
             "retrieve": {"generate"},
-            "verify": {"generate", "approve"},
-            "generate": {"generate", "verify"},
+            "verify": {"escalate", "approve"},
+            "generate": {"escalate", "verify", "approve"},
+            "escalate": {"generate", "approve"},
             "approve": {"generate"},
         }
         if node not in allowed.get(previous, set()):
@@ -326,7 +330,7 @@ def _call_retry_count(call: Dict[str, Any]) -> int:
     return int(result.get("retry_count", usage.get("retry_count", 0)) or 0)
 
 
-AGENT_NODE_NAMES = ("classify", "retrieve", "generate", "verify", "approve")
+AGENT_NODE_NAMES = ("classify", "retrieve", "generate", "verify", "escalate", "approve")
 
 
 def _node_elapsed_seconds(result: Dict[str, Any]) -> Dict[str, Optional[float]]:
