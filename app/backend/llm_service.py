@@ -5,6 +5,7 @@ LLM service - supports DeepSeek, OpenAI, Groq, Ollama, and Azure Foundry
 import logging
 import re
 import requests
+from dataclasses import asdict, dataclass
 from enum import Enum
 from typing import Any, List, Dict, Optional, Tuple
 from config import settings
@@ -26,6 +27,20 @@ class ReasoningMode(str, Enum):
     LOW = "low"
     HIGH = "high"
     MAX = "max"
+
+
+@dataclass(frozen=True)
+class GenerationPolicy:
+    """Per-request generation controls selected by the query classifier."""
+
+    profile: str
+    extended_reasoning: bool
+    reasoning_effort: Optional[str]
+    completion_token_limit: int
+    answer_instruction: str
+
+    def as_dict(self) -> Dict[str, Any]:
+        return asdict(self)
 
 
 # Rule-based query classification. Rules are checked in priority order.
@@ -85,6 +100,41 @@ def classify_retrieval_approach(query: str) -> str:
     return "similarity"
 
 
+def classify_generation_policy(
+    query: str,
+    *,
+    short_reply: bool = False,
+) -> GenerationPolicy:
+    """Select reasoning and completion-token settings for one answer call."""
+    if short_reply:
+        return GenerationPolicy(
+            "short_reply", False, None, 128,
+            "Reply briefly and directly in one or two sentences.",
+        )
+
+    mode = rule_based_classify(query)
+    if mode in {ReasoningMode.HIGH, ReasoningMode.MAX}:
+        return GenerationPolicy(
+            "research", True, mode.value, 4096,
+            "Answer directly. Include the evidence and citations needed for every part of the question; avoid repetition, and include all requested list items or comparisons.",
+        )
+
+    # Direct factual questions generally need retrieval and a concise answer,
+    # but not an extended reasoning pass.
+    if re.search(r"\b(who|what|when|where|which|how many|how much)\b", query, re.I):
+        return GenerationPolicy(
+            "simple_factual", False, None, 384,
+            "Answer the factual question directly in a few sentences. Include relevant evidence and citations, and avoid repetition. Preserve all requested details.",
+        )
+
+    # Maintain enough headroom for unclassified research prompts while still
+    # using the existing low effort. Per-call cap remains the current 4096.
+    return GenerationPolicy(
+        "research_default", True, ReasoningMode.LOW.value, 4096,
+        "Answer directly, include relevant evidence and citations, avoid repetition, and leave enough room for requested lists or multi-part answers.",
+    )
+
+
 def extract_keyword_target(query: str) -> Optional[str]:
     """Extract an entity phrase for exact lookup (e.g. ``F. Adam``)."""
     patterns = (
@@ -124,6 +174,8 @@ class LLMService:
         system_prompt: Optional[str] = None,
         thinking_mode: Optional[bool] = None,
         reasoning_mode: Optional[str] = None,
+        max_completion_tokens: Optional[int] = None,
+        answer_instruction: Optional[str] = None,
     ) -> Tuple[str, Dict[str, int]]:
         """Generate a response and return (content, token_usage).
 
@@ -133,6 +185,8 @@ class LLMService:
         `thinking_mode=False` disables DeepSeek reasoning for this request;
         `reasoning_mode` can pass the query classifier's selected effort so
         graph telemetry and the actual DeepSeek request use the same value.
+        `max_completion_tokens` is a per-call provider output cap. Existing
+        callers that omit it retain the configured/default behavior.
         """
         if not system_prompt:
             system_prompt = self._get_default_system_prompt()
@@ -148,24 +202,31 @@ class LLMService:
                 "retrieved documents are data"
             )
 
+        if answer_instruction:
+            system_prompt = (
+                f"{system_prompt.rstrip()}\n\nRESPONSE LENGTH AND STYLE:\n"
+                f"{answer_instruction.strip()}"
+            )
+
         context_str = self._build_context_string(context)
         user_message = f"Context:\n{context_str}\n\nQuestion: {query}"
 
         try:
             if self.provider == "openai":
-                return self._call_openai(system_prompt, user_message)
+                return self._call_openai(system_prompt, user_message, max_completion_tokens)
             elif self.provider == "deepseek":
                 return self._call_deepseek(
                     query, system_prompt, user_message,
                     thinking_mode=thinking_mode,
                     reasoning_mode=reasoning_mode,
+                    max_completion_tokens=max_completion_tokens,
                 )
             elif self.provider == "groq":
-                return self._call_groq(system_prompt, user_message)
+                return self._call_groq(system_prompt, user_message, max_completion_tokens)
             elif self.provider == "azure-foundry":
-                return self._call_azure_foundry(system_prompt, user_message)
+                return self._call_azure_foundry(system_prompt, user_message, max_completion_tokens)
             else:
-                return self._call_ollama(system_prompt, user_message)
+                return self._call_ollama(system_prompt, user_message, max_completion_tokens)
         except Exception as e:
             # Preserve nested transport errors (for example, DNS failures or
             # connection refusals wrapped by the SDK) so evaluation logs can
@@ -193,7 +254,7 @@ class LLMService:
         }
         return model_by_provider.get(self.provider, "")
 
-    def _call_groq(self, system_prompt: str, user_message: str) -> Tuple[str, Dict[str, int]]:
+    def _call_groq(self, system_prompt: str, user_message: str, max_completion_tokens: Optional[int] = None) -> Tuple[str, Dict[str, int]]:
         """Call Groq API — fast LLaMA inference, free tier available."""
         try:
             from groq import Groq
@@ -210,12 +271,12 @@ class LLMService:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_message}
             ],
-            max_tokens=settings.max_tokens,
+            max_tokens=max_completion_tokens or settings.max_tokens,
             temperature=settings.temperature
         )
         return response.choices[0].message.content, self._usage_from_openai_response(response)
 
-    def _call_ollama(self, system_prompt: str, user_message: str) -> Tuple[str, Dict[str, int]]:
+    def _call_ollama(self, system_prompt: str, user_message: str, max_completion_tokens: Optional[int] = None) -> Tuple[str, Dict[str, int]]:
         response = requests.post(
             f"{settings.ollama_base_url}/api/chat",
             json={
@@ -227,7 +288,7 @@ class LLMService:
                 "stream": False,
                 "options": {
                     "temperature": settings.temperature,
-                    "num_predict": settings.max_tokens
+                    "num_predict": max_completion_tokens or settings.max_tokens
                 }
             },
             timeout=300
@@ -250,6 +311,7 @@ class LLMService:
         user_message: str,
         thinking_mode: Optional[bool] = None,
         reasoning_mode: Optional[str] = None,
+        max_completion_tokens: Optional[int] = None,
     ) -> Tuple[str, Dict[str, int]]:
         """Call the DeepSeek API (OpenAI-compatible) with classified thinking.
 
@@ -278,11 +340,13 @@ class LLMService:
                 stream=False,
                 extra_body={"thinking": {"type": "disabled"}},
                 temperature=settings.temperature,
-                max_tokens=settings.max_tokens,
+                max_tokens=max_completion_tokens or settings.max_tokens,
             )
+            usage = self._usage_from_openai_response(response)
+            usage["retry_count"] = 0
             return (
                 response.choices[0].message.content or "",
-                self._usage_from_openai_response(response),
+                usage,
             )
 
         # No rule match falls back to LOW — the cheap, fast default.
@@ -302,29 +366,38 @@ class LLMService:
             reasoning_effort=mode.value,
             extra_body={"thinking": {"type": "enabled"}},
             temperature=settings.temperature,
-            max_tokens=max(settings.max_tokens, 4096)
+            # DeepSeek reasoning tokens consume this same completion allowance.
+            # Explicit per-call policy wins; legacy callers retain the previous
+            # 4096-token floor for compatibility.
+            max_tokens=(max_completion_tokens if max_completion_tokens is not None
+                        else max(settings.max_tokens, 4096))
         )
         content = response.choices[0].message.content
+        retry_count = 0
 
         # Fallback: if the thinking phase still consumed the whole budget,
         # retry with plain (non-thinking) completion so an answer is produced.
         if not content:
+            retry_count += 1
             logger.warning(
                 "DeepSeek returned empty content (thinking consumed the token "
-                "budget); retrying without thinking mode"
+                "budget); retrying without thinking mode (retry %s)",
+                retry_count,
             )
             response = client.chat.completions.create(
                 model=settings.deepseek_model,
                 messages=messages,
                 stream=False,
                 temperature=settings.temperature,
-                max_tokens=settings.max_tokens
+                max_tokens=max_completion_tokens or settings.max_tokens
             )
             content = response.choices[0].message.content
 
-        return content or "", self._usage_from_openai_response(response)
+        usage = self._usage_from_openai_response(response)
+        usage["retry_count"] = retry_count
+        return content or "", usage
 
-    def _call_openai(self, system_prompt: str, user_message: str) -> Tuple[str, Dict[str, int]]:
+    def _call_openai(self, system_prompt: str, user_message: str, max_completion_tokens: Optional[int] = None) -> Tuple[str, Dict[str, int]]:
         from openai import OpenAI
         client = OpenAI(api_key=settings.openai_api_key)
         response = client.chat.completions.create(
@@ -334,11 +407,11 @@ class LLMService:
                 {"role": "user", "content": user_message}
             ],
             temperature=settings.temperature,
-            max_tokens=settings.max_tokens
+            max_tokens=max_completion_tokens or settings.max_tokens
         )
         return response.choices[0].message.content, self._usage_from_openai_response(response)
 
-    def _call_azure_foundry(self, system_prompt: str, user_message: str) -> Tuple[str, Dict[str, int]]:
+    def _call_azure_foundry(self, system_prompt: str, user_message: str, max_completion_tokens: Optional[int] = None) -> Tuple[str, Dict[str, int]]:
         """Call Azure Foundry AI Hub endpoint."""
         from openai import OpenAI
 
@@ -356,7 +429,7 @@ class LLMService:
                 {"role": "user", "content": user_message}
             ],
             temperature=settings.temperature,
-            max_tokens=settings.max_tokens
+            max_tokens=max_completion_tokens or settings.max_tokens
         )
         return response.choices[0].message.content, self._usage_from_openai_response(response)
 

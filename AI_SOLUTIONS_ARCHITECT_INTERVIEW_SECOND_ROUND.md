@@ -148,6 +148,8 @@ All 50 agent workflows completed and followed the expected graph path. The judge
 
 I built `agent_evaluation.py` to run the LangGraph research workflow against the gold questions in `sofafea_rag_eval.md`. It invokes the same `run_research` workflow used by the API, captures each question's answer, node sequence, approval trace, sanitized service-call arguments/results, latency, token usage, and estimated cost, and appends one JSON object per line to `app/backend/agent_evaluation_results.jsonl`. The trace records counts, dimensions, and parameter values rather than copying retrieved source text into the evaluation log.
 
+The evaluation now also records elapsed time per workflow node (`classify`, `retrieve`, `generate`, `verify`, and `approve`) and reports the mean for each node across runs that reached it. This makes latency diagnosis actionable: for example, a slow question can be attributed to model generation versus local embedding/retrieval or verifier work. Citation-verifier outputs are normalized from bracketed or plain numeric IDs; only exact `OK` counts as supported, while unsupported, malformed, and verifier-error outcomes are separately recorded. DeepSeek reasoning tokens consume the same per-call completion allowance, so the per-node generation timing and selected token/reasoning policy are useful together when analyzing latency and cost.
+
 The evaluator checks several distinct things instead of treating a correct-looking answer as proof that the whole agent worked:
 
 | Evaluation area | What the harness measures | What a good score means—and what it does not mean |
@@ -253,7 +255,7 @@ The additional Q1 repeat also scored 0, so this was not a one-off completion. Q1
 
 ## 16. "Tell me about a time you were wrong or something failed in production."
 
-> The thinking-mode bug: DeepSeek's reasoning tokens counted against a 300-token budget, so the model spent its entire budget thinking and returned an empty answer — the chatbot showed only sources. I'd shipped a feature (thinking mode) without checking its interaction with token limits. The fix had three parts: reserve enough budget for the final answer, retry without thinking mode if content is empty, and log the reasoning mode per query so it's visible. The lesson I carry: every new LLM feature needs a budget and an observable fallback — and my per-query logging is what made the failure diagnosable in the first place.
+> I diagnosed a token-budget interaction: DeepSeek's reasoning tokens count against the completion allowance, so a reasoning-heavy call could return an empty visible answer. I now classify each query into a per-call policy: simple facts disable extended reasoning and use a 384-token cap, while multi-step research retains reasoning with the existing 4,096-token cap. If a reasoning call returns empty content, it retries once without reasoning, and the retry is logged. The verifier and evaluation judge have separate small caps and run without extended reasoning. These per-call caps are distinct from the LangGraph cumulative token accounting; I do not raise the research cap without evaluation evidence.
 
 ## 17. Rapid technical judgment (answer in 2–3 sentences each)
 
@@ -312,7 +314,7 @@ The additional Q1 repeat also scored 0, so this was not a one-off completion. Q1
 
 4. **"Tell me about a time something failed in production."**
 
-> The thinking-mode bug. DeepSeek has a reasoning mode, and the reasoning tokens counted against a 300-token output budget. So the model spent its entire budget thinking and returned an empty answer — the chatbot showed sources but no response. I had shipped thinking mode without checking its interaction with the token limit. The fix had three parts: reserve enough budget for the final answer, retry without thinking mode if the output comes back empty, and log the reasoning mode per query so it stays visible. The lesson I carry: every new LLM feature ships with a budget and an observable fallback — and the per-query logging is what made this diagnosable in the first place.
+> DeepSeek's reasoning tokens count against the completion allowance, so a reasoning-heavy call could return an empty visible answer or take much longer. The LangGraph workflow now starts on-topic questions with low reasoning. If that generation is empty/failed, or its citation verifier rejects the answer or returns malformed output, the graph can escalate once to high reasoning using the same retrieved context. Verifier errors do not trigger escalation. I record each attempt's mode, latency, tokens, cost, and escalation reason; the evaluation compares low-first success and high-effort recovery instead of assuming that escalation improves outcomes. Per-call limits remain separate from cumulative agent-token accounting.
 
 5. **"How do you make an LLM feature reliable enough for an enterprise customer?"**
 

@@ -143,7 +143,13 @@ def _judge(case: Dict[str, Any], answer: str, context: Sequence[Dict[str, Any]])
     )
     try:
         raw, usage = llm_service.generate_response_with_usage(
-            payload, [], system_prompt=JUDGE_PROMPT
+            payload,
+            [],
+            system_prompt=JUDGE_PROMPT,
+            thinking_mode=False,
+            reasoning_mode="low",
+            max_completion_tokens=512,
+            answer_instruction="Return only the requested compact evaluation JSON.",
         )
         if raw.startswith("Error generating response:"):
             detail = raw.removeprefix("Error generating response:").strip()
@@ -168,15 +174,29 @@ def _path_metrics(result: Dict[str, Any]) -> Dict[str, Any]:
     )
     error_answer = answer.startswith("Error generating response:")
 
-    # The implemented graph has one normal pass. A human "revise" decision
-    # permits another generate -> verify -> approve cycle.
-    expected = ["classify", "retrieve"]
-    for i, approval in enumerate(approvals):
-        expected.extend(["generate", "verify", "approve"])
-        if approval.get("decision") != "revise":
+    # Escalation adds at most one high-effort generation, either immediately
+    # after a failed low call or after low verification rejects the draft.
+    expected = ["classify", "retrieve", "generate"]
+    escalation_reason = result.get("escalation_reason")
+    if escalation_reason == "low_generation_empty_or_error":
+        if result.get("verification_status") == "generation_failed":
+            expected.extend(["generate", "approve"])
+        else:
+            expected.extend(["generate", "verify", "approve"])
+    elif escalation_reason:
+        if result.get("verification_status") == "generation_failed":
+            expected.extend(["verify", "generate", "approve"])
+        else:
+            expected.extend(["verify", "generate", "verify", "approve"])
+    else:
+        expected.extend(["verify", "approve"])
+    # Human revisions may append a bounded-by-human generate/verify/approve
+    # cycle; reflect the actual recorded decisions when present.
+    for approval in approvals[1:]:
+        if approval.get("decision") == "revise":
+            expected.extend(["generate", "verify", "approve"])
+        else:
             break
-    if complete and (not approvals or approvals[-1].get("decision") == "revise"):
-        expected.extend(["generate", "verify", "approve"])
 
     known = {"classify", "retrieve", "generate", "verify", "approve"}
     valid = bool(nodes) and all(node in known for node in nodes)
@@ -190,8 +210,8 @@ def _path_metrics(result: Dict[str, Any]) -> Dict[str, Any]:
         allowed = {
             "classify": {"retrieve"},
             "retrieve": {"generate"},
-            "generate": {"verify"},
-            "verify": {"approve"},
+            "verify": {"generate", "approve"},
+            "generate": {"generate", "verify"},
             "approve": {"generate"},
         }
         if node not in allowed.get(previous, set()):
@@ -297,6 +317,42 @@ def _tool_metrics(result: Dict[str, Any], final_chunk_count: int) -> Dict[str, A
         "redundant_tool_calls": redundant,
         "call_trace": calls,
     }
+
+
+def _call_retry_count(call: Dict[str, Any]) -> int:
+    """Read the count of empty-response retries recorded for one LLM call."""
+    result = call.get("result") or {}
+    usage = result.get("usage") or {}
+    return int(result.get("retry_count", usage.get("retry_count", 0)) or 0)
+
+
+AGENT_NODE_NAMES = ("classify", "retrieve", "generate", "verify", "approve")
+
+
+def _node_elapsed_seconds(result: Dict[str, Any]) -> Dict[str, Optional[float]]:
+    """Sum recorded node iterations; absent/unreached nodes remain None."""
+    totals: Dict[str, float] = {}
+    for entry in result.get("step_log") or []:
+        name = str(entry.get("step", ""))
+        if not name.startswith("agent:"):
+            continue
+        node = name.removeprefix("agent:")
+        seconds = entry.get("seconds")
+        if node in AGENT_NODE_NAMES and isinstance(seconds, (int, float)):
+            totals[node] = totals.get(node, 0.0) + float(seconds)
+    return {
+        node: round(totals[node], 6) if node in totals else None
+        for node in AGENT_NODE_NAMES
+    }
+
+
+def _mean_node_elapsed(records: Sequence[Dict[str, Any]], node: str) -> Optional[float]:
+    values = [
+        record.get("node_elapsed_seconds", {}).get(node)
+        for record in records
+    ]
+    values = [value for value in values if isinstance(value, (int, float))]
+    return round(sum(values) / len(values), 6) if values else None
 
 
 def _jaccard_answers(answers: Sequence[str]) -> Optional[float]:
@@ -407,11 +463,31 @@ def main() -> None:
                     "status": result.get("status"),
                     "answer": answer,
                     "mode": result.get("mode"),
+                    "generation_policy": result.get("generation_policy"),
+                    "generation_completion_token_limit": (
+                        (result.get("generation_policy") or {}).get("completion_token_limit")
+                    ),
+                    "verification_policy": {
+                        "profile": "citation_verifier",
+                        "extended_reasoning": False,
+                        "completion_token_limit": 96,
+                    },
+                    "judge_policy": {
+                        "profile": "evaluation_judge",
+                        "extended_reasoning": False,
+                        "completion_token_limit": 512,
+                    } if not args.skip_judge else None,
                     "verified": result.get("verified"),
                     "verification_note": result.get("verification_note"),
+                    "verification_status": result.get("verification_status"),
+                    "generation_attempts": result.get("generation_attempts", []),
+                    "escalation_used": result.get("escalation_used", False),
+                    "escalation_reason": result.get("escalation_reason"),
+                    "node_elapsed_seconds": _node_elapsed_seconds(result),
                     "human_approval_trace": result.get("approval_trace") or [],
                     "duration_seconds": round(time.perf_counter() - t0, 4),
                     "agent_usage": result.get("usage") or {},
+                    "judge_retry_count": 0,
                     "error": result.get("error"),
                 }
                 usage = record["agent_usage"]
@@ -436,10 +512,55 @@ def main() -> None:
                     )
                 record.update(_path_metrics(result))
                 record.update(_tool_metrics(result, args.final_chunk_count))
+                record["generation_retry_count"] = sum(
+                    _call_retry_count(call)
+                    for call in record.get("call_trace", [])
+                    if call.get("node") == "generate"
+                )
+                record["verification_retry_count"] = sum(
+                    _call_retry_count(call)
+                    for call in record.get("call_trace", [])
+                    if call.get("node") == "verify"
+                )
+                record["agent_retry_count"] = (
+                    record["generation_retry_count"]
+                    + record["verification_retry_count"]
+                )
+                attempts = record["generation_attempts"]
+                first_attempt = attempts[0] if attempts else {}
+                record["low_first_success"] = bool(
+                    first_attempt
+                    and first_attempt.get("reasoning_mode") == "low"
+                    and not first_attempt.get("empty_response")
+                    and not first_attempt.get("provider_error")
+                    and not (first_attempt.get("usage") or {}).get("retry_count", 0)
+                    and not record["escalation_used"]
+                )
+                record["high_reasoning_recovery"] = bool(
+                    record["escalation_used"]
+                    and attempts
+                    and attempts[-1].get("reasoning_mode") == "high"
+                    and bool((answer or "").strip())
+                    and record.get("verified") is True
+                )
+                for attempt in attempts:
+                    attempt["estimated_cost_usd"] = estimate_llm_cost(
+                        provider=settings.llm_provider,
+                        model=llm_service.get_active_model_name(),
+                        input_tokens=(attempt.get("usage") or {}).get("prompt_tokens"),
+                        output_tokens=(attempt.get("usage") or {}).get("completion_tokens"),
+                        input_cache_hit_tokens=(attempt.get("usage") or {}).get("prompt_cache_hit_tokens"),
+                        input_cache_miss_tokens=(attempt.get("usage") or {}).get("prompt_cache_miss_tokens"),
+                    )
+                record["generation_attempt_count"] = len(attempts)
+                record["generation_total_attempt_latency_seconds"] = sum(
+                    float(attempt.get("elapsed_seconds", 0) or 0) for attempt in attempts
+                )
 
                 if not args.skip_judge and answer:
                     judged, judge_usage = _judge(case, answer, context)
                     record["judge_usage"] = judge_usage
+                    record["judge_retry_count"] = int(judge_usage.get("retry_count", 0) or 0)
                     if judge_usage.get("error"):
                         print(
                             f"\nEVALUATION STOPPED after {case['id']} due to an LLM judge error.\n"
@@ -487,6 +608,11 @@ def main() -> None:
                     record["reasoning_coherence"] = None
                     record["hallucination_rate"] = None
 
+                # Total empty-response retries across answer generation,
+                # citation verification, and (when enabled) the LLM judge.
+                record["retry_count"] = (
+                    record["agent_retry_count"] + record["judge_retry_count"]
+                )
                 case_records.append(record)
                 records.append(record)
             consistency = _jaccard_answers([r.get("answer", "") for r in case_records if r.get("answer")])
@@ -505,6 +631,10 @@ def main() -> None:
         for approval in record.get("human_approval_trace", [])
         if approval.get("human") and approval.get("decision") in {"approve", "revise"}
     ]
+    policy_counts = Counter(
+        (record.get("generation_policy") or {}).get("profile", "unknown")
+        for record in records
+    )
     summary = {
         "record_type": "agent_summary",
         "run_id": run_id,
@@ -515,6 +645,19 @@ def main() -> None:
         "final_chunk_count": args.final_chunk_count,
         "retrieval_candidate_k": settings.retrieval_candidate_k,
         "repeats_per_question": args.repeats,
+        "generation_policy_counts": dict(policy_counts),
+        "per_call_completion_limits": {
+            "answer_generation_by_question": [
+                {
+                    "question_id": record.get("question_id"),
+                    "profile": (record.get("generation_policy") or {}).get("profile"),
+                    "limit": record.get("generation_completion_token_limit"),
+                }
+                for record in records
+            ],
+            "citation_verifier": 96,
+            "evaluation_judge": 512 if not args.skip_judge else None,
+        },
         "elapsed_seconds": round(time.perf_counter() - started, 2),
         "metrics": {
             "task_completion_rate": _average(records, "task_completed"),
@@ -531,6 +674,28 @@ def main() -> None:
             "hallucination_rate": _average(records, "hallucination_rate"),
             "self_consistency_jaccard": _average(records, "self_consistency_jaccard"),
             "mean_latency_seconds": _average(records, "duration_seconds"),
+            "low_first_success_rate": _average(records, "low_first_success"),
+            "high_reasoning_escalation_rate": _average(records, "escalation_used"),
+            "high_reasoning_recovery_rate": _average(
+                [r for r in records if r.get("escalation_used")],
+                "high_reasoning_recovery",
+            ),
+            "mean_generation_attempt_count": _average(records, "generation_attempt_count"),
+            "mean_generation_attempt_latency_seconds": round(
+                sum(
+                    float(attempt.get("elapsed_seconds", 0) or 0)
+                    for record in records
+                    for attempt in record.get("generation_attempts", [])
+                ) / sum(len(record.get("generation_attempts", [])) for record in records),
+                6,
+            ) if any(record.get("generation_attempts") for record in records) else None,
+            "mean_total_generation_attempt_latency_per_question_seconds": _average(
+                records, "generation_total_attempt_latency_seconds"
+            ),
+            "mean_node_elapsed_seconds": {
+                node: _mean_node_elapsed(records, node)
+                for node in AGENT_NODE_NAMES
+            },
             "mean_agent_cost_usd": _average(records, "agent_cost_usd"),
             "mean_judge_cost_usd": _average(records, "judge_cost_usd"),
             "mean_agent_completion_tokens": _average(
@@ -540,6 +705,13 @@ def main() -> None:
                 ],
                 "completion_tokens",
             ),
+            "agent_retry_count_total": sum(r.get("agent_retry_count", 0) for r in records),
+            "generation_retry_count_total": sum(r.get("generation_retry_count", 0) for r in records),
+            "verification_retry_count_total": sum(r.get("verification_retry_count", 0) for r in records),
+            "mean_agent_retry_count_per_attempt": _average(records, "agent_retry_count"),
+            "judge_retry_count_total": sum(r.get("judge_retry_count", 0) for r in records),
+            "retry_count_total": sum(r.get("retry_count", 0) for r in records),
+            "mean_retry_count_per_attempt": _average(records, "retry_count"),
             "human_approval_rate": (
                 sum(decision == "approve" for decision in human_decisions) / len(human_decisions)
                 if human_decisions else None

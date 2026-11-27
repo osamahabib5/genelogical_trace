@@ -100,8 +100,11 @@ class Settings(BaseSettings):
     # Agent orchestration (LangGraph research agent, /api/queries/research)
     # Cumulative completion-token budget per research run.
     agent_token_budget: int = 4000
+    # If the low-reasoning draft is empty/failed or verifier rejects its
+    # citations, allow exactly one high-reasoning generation using same context.
+    agent_high_reasoning_escalation: bool = True
     # True pauses each research run for human approval before returning.
-    require_human_approval: bool = True
+    require_human_approval: bool = False
 
     # Security guardrail: run a second LLM pass after every /ask answer that
     # audits the draft against the retrieved context and replaces

@@ -203,6 +203,8 @@ def log_rag_event(
     estimated_cost_usd: Optional[float] = None,
     pricing_rate: Optional[str] = None,
     reasoning_mode: Optional[str] = None,
+    generation_policy: Optional[Dict[str, Any]] = None,
+    completion_token_limit: Optional[int] = None,
     json_path: Optional[Union[str, Path]] = None,
 ) -> None:
     """Append one event object to the RAG summary JSON Lines file.
@@ -259,6 +261,8 @@ def log_rag_event(
         "estimated_cost_usd": estimated_cost_usd,
         "pricing_rate": pricing_rate,
         "reasoning_mode": reasoning_mode,
+        "generation_policy": generation_policy,
+        "completion_token_limit": completion_token_limit,
     }
 
     path = Path(json_path) if json_path else DEFAULT_JSON_PATH
@@ -310,6 +314,8 @@ def rag_event_context(
         "estimated_cost_usd": None,
         "pricing_rate": None,
         "reasoning_mode": None,
+        "generation_policy": None,
+        "completion_token_limit": None,
     }
     try:
         yield event

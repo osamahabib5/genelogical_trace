@@ -87,7 +87,16 @@ def verify_answer(
     payload = f"QUESTION: {query}\n\nDRAFT ANSWER:\n{answer.strip()}"
     try:
         content, usage = llm_service.generate_response_with_usage(
-            payload, context, VERIFIER_SYSTEM_PROMPT
+            payload,
+            context,
+            VERIFIER_SYSTEM_PROMPT,
+            thinking_mode=False,
+            reasoning_mode="low",
+            max_completion_tokens=128,
+            answer_instruction=(
+                'Return only the requested compact JSON object with verdict and reason; '
+                'keep the reason to one short sentence.'
+            ),
         )
     except ValueError as exc:
         # System-prompt guardrail tripped (should never happen here).

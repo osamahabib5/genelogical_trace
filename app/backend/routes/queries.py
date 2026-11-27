@@ -14,7 +14,7 @@ from database import SessionLocal, QueryHistory, AzureSessionLocal
 from config import settings
 from embedding_service import embedding_service
 from retrieval_service import RetrievalService
-from llm_service import llm_service
+from llm_service import llm_service, classify_generation_policy
 from rag_logging import rag_event_context, step_timer, estimate_llm_cost, deepseek_pricing_rate
 from document_processor import DocumentProcessor
 from answer_verifier import verify_answer
@@ -230,6 +230,9 @@ async def ask_chatbot(
 
     query = request.query
     include_context = request.include_context
+    generation_policy = classify_generation_policy(
+        query, short_reply=is_small_talk(query)
+    )
 
     try:
         start_time = time.time()
@@ -282,7 +285,14 @@ async def ask_chatbot(
             logger.info(f"Total context sources: {len(context)}")
 
             with step_timer(event, "llm answer generation") as llm_step:
-                response, usage = llm_service.generate_response_with_usage(query, context)
+                response, usage = llm_service.generate_response_with_usage(
+                    query,
+                    context,
+                    thinking_mode=generation_policy.extended_reasoning,
+                    reasoning_mode=generation_policy.reasoning_effort,
+                    max_completion_tokens=generation_policy.completion_token_limit,
+                    answer_instruction=generation_policy.answer_instruction,
+                )
             generation_mode = getattr(llm_service, "last_reasoning_mode", None)
             event["response_time_seconds"] = llm_step["seconds"]
             event["api_calls_made"].append(f"llm ({settings.llm_provider})")
@@ -348,6 +358,8 @@ async def ask_chatbot(
                 else "flat"
             )
             event["reasoning_mode"] = generation_mode
+            event["generation_policy"] = generation_policy.as_dict()
+            event["completion_token_limit"] = generation_policy.completion_token_limit
             event["estimated_cost_usd"] = estimate_llm_cost(
                 provider=settings.llm_provider,
                 model=llm_service.get_active_model_name(),
@@ -438,12 +450,18 @@ def research_agent(request: AskRequest, db: Session = Depends(get_db)):
                     system_prompt=OUT_OF_SCOPE_REPLY_PROMPT,
                     thinking_mode=False,
                     reasoning_mode="low",
+                    max_completion_tokens=128,
+                    answer_instruction="Reply briefly and directly in one or two sentences.",
                 )
             event["api_calls_made"].append(f"llm ({settings.llm_provider})")
             event["final_response"] = response
             event["reasoning_mode"] = getattr(
                 llm_service, "last_reasoning_mode", "low"
             )
+            event["generation_policy"] = classify_generation_policy(
+                query, short_reply=True
+            ).as_dict()
+            event["completion_token_limit"] = 128
             event["input_tokens"] = (usage or {}).get("prompt_tokens")
             event["output_tokens"] = (usage or {}).get("completion_tokens")
             event["input_cache_hit_tokens"] = (usage or {}).get("prompt_cache_hit_tokens")
@@ -484,6 +502,10 @@ def research_agent(request: AskRequest, db: Session = Depends(get_db)):
             event["api_calls_made"].append(f"llm ({settings.llm_provider})")
             event["final_response"] = result.get("answer", "")
             event["reasoning_mode"] = result.get("mode")
+            event["generation_policy"] = result.get("generation_policy")
+            event["completion_token_limit"] = (
+                (result.get("generation_policy") or {}).get("completion_token_limit")
+            )
             usage = result.get("usage") or {}
             event["input_tokens"] = usage.get("prompt_tokens")
             event["output_tokens"] = usage.get("completion_tokens")
@@ -536,7 +558,15 @@ def research_agent(request: AskRequest, db: Session = Depends(get_db)):
                 candidate_k=settings.retrieval_candidate_k,
             )
         )
-        response, _ = llm_service.generate_response_with_usage(query, chunks)
+        fallback_policy = classify_generation_policy(query)
+        response, _ = llm_service.generate_response_with_usage(
+            query,
+            chunks,
+            thinking_mode=fallback_policy.extended_reasoning,
+            reasoning_mode=fallback_policy.reasoning_effort,
+            max_completion_tokens=fallback_policy.completion_token_limit,
+            answer_instruction=fallback_policy.answer_instruction,
+        )
         return {
             "query": query,
             "response": response,

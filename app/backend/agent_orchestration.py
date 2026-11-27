@@ -14,6 +14,7 @@ Settings (see config.py / .env):
 """
 
 import logging
+import re
 import time
 import uuid
 from typing import Any, Dict, List, Optional, TypedDict
@@ -28,9 +29,9 @@ from embedding_service import embedding_service
 from retrieval_service import RetrievalService
 from llm_service import (
     llm_service,
-    rule_based_classify,
     classify_retrieval_approach,
     extract_keyword_target,
+    classify_generation_policy,
     ReasoningMode,
 )
 
@@ -48,7 +49,11 @@ def _console(step: int, name: str, detail: str) -> None:
 class ResearchState(TypedDict, total=False):
     query: str
     final_chunk_count: int
-    mode: str                 # low | high | max
+    mode: str                 # disabled | low | high | max
+    generation_policy: Dict[str, Any]
+    generation_attempts: List[Dict[str, Any]]
+    escalation_used: bool
+    escalation_reason: str
     retrieval_approach: str   # keyword | similarity
     retrieval_keyword: str
     context: List[Dict[str, Any]]
@@ -57,6 +62,7 @@ class ResearchState(TypedDict, total=False):
     budget_used: int
     note: str
     verified: bool
+    verification_status: str
     verification_note: str
     revision_feedback: str
     approved: bool
@@ -68,11 +74,51 @@ class ResearchState(TypedDict, total=False):
 
 VERIFY_PROMPT = """You are a strict citation auditor for a genealogy archive.
 
-Given a draft answer and the retrieved document context below, list ONLY the
-footnote citations [N] in the answer that are NOT actually supported by the
-context. If every citation is supported, reply with exactly: OK
+Given a draft answer and the retrieved document context below, reply with
+exactly `OK` if every citation is supported. Otherwise reply with
+`UNSUPPORTED: [N], [M]`, listing only unsupported citation IDs. If unsupported
+claims have no citation IDs, reply `UNSUPPORTED: none`.
 
-Do not add commentary."""
+Do not add commentary or any other text."""
+
+
+def _parse_verifier_response(raw: str) -> Dict[str, Any]:
+    """Normalize the verifier's compact protocol without accepting ambiguity."""
+    text = (raw or "").strip()
+    if text == "OK":
+        return {"status": "supported", "verified": True, "citation_ids": [], "reason": "OK"}
+
+    match = re.fullmatch(r"UNSUPPORTED:\s*(.+)", text, flags=re.IGNORECASE)
+    if not match:
+        return {
+            "status": "malformed", "verified": False, "citation_ids": [],
+            "reason": f"malformed verifier response: {text[:160]}",
+        }
+
+    payload = match.group(1).strip()
+    if payload.lower() == "none":
+        return {"status": "unsupported", "verified": False, "citation_ids": [], "reason": "UNSUPPORTED: none"}
+
+    ids = []
+    for item in payload.split(","):
+        item = item.strip()
+        citation_match = re.fullmatch(r"(?:\[(\d+)\]|(\d+))", item)
+        if not citation_match:
+            return {
+                "status": "malformed", "verified": False, "citation_ids": [],
+                "reason": f"malformed verifier response: {text[:160]}",
+            }
+        citation_id = citation_match.group(1) or citation_match.group(2)
+        if citation_id not in ids:
+            ids.append(citation_id)
+
+    if not ids:
+        return {
+            "status": "malformed", "verified": False, "citation_ids": [],
+            "reason": f"malformed verifier response: {text[:160]}",
+        }
+    normalized = "UNSUPPORTED: " + ", ".join(f"[{citation_id}]" for citation_id in ids)
+    return {"status": "unsupported", "verified": False, "citation_ids": ids, "reason": normalized}
 
 
 def _db(config: RunnableConfig):
@@ -138,10 +184,18 @@ def _call(state: ResearchState, name: str, arguments: Dict[str, Any], fn, summar
 
 
 def node_classify(state: ResearchState, config: RunnableConfig) -> ResearchState:
-    """Classify reasoning effort and choose an appropriate retrieval approach."""
+    """Classify generation policy and choose an appropriate retrieval approach."""
     t0 = time.perf_counter()
-    mode = rule_based_classify(state["query"])
-    state["mode"] = (mode or ReasoningMode.LOW).value
+    policy = classify_generation_policy(state["query"])
+    state["generation_policy"] = policy.as_dict()
+    # Every on-topic first attempt uses low effort; preserve the query's
+    # existing completion cap and answer-style instruction.
+    state["generation_policy"].update({
+        "profile": "low_first",
+        "extended_reasoning": True,
+        "reasoning_effort": ReasoningMode.LOW.value,
+    })
+    state["mode"] = ReasoningMode.LOW.value
     state["retrieval_approach"] = classify_retrieval_approach(state["query"])
     target = extract_keyword_target(state["query"])
     if target:
@@ -149,13 +203,15 @@ def node_classify(state: ResearchState, config: RunnableConfig) -> ResearchState
     state.setdefault("tool_log", []).append("rule_based_classify")
     _record(state, "agent:classify", t0)
     logger.info(
-        "agent classify -> reasoning=%s retrieval=%s keyword=%s",
-        state["mode"], state["retrieval_approach"], target,
+        "agent classify -> policy=%s reasoning=%s token_limit=%s retrieval=%s keyword=%s",
+        policy.profile, state["mode"], policy.completion_token_limit,
+        state["retrieval_approach"], target,
     )
     _console(
         1,
         "classify",
-        f"query: '{state['query'][:120]}' -> reasoning mode: {state['mode']}; "
+        f"query: '{state['query'][:120]}' -> policy: {policy.profile}, "
+        f"reasoning: {state['mode']}, completion cap: {policy.completion_token_limit}; "
         f"retrieval: {state['retrieval_approach']}"
         + (f" (keyword: {target})" if target else ""),
     )
@@ -271,19 +327,51 @@ def node_generate(state: ResearchState, config: RunnableConfig) -> ResearchState
             f"{revision_feedback}"
         )
         state["revision_feedback"] = ""
+    selected_mode = state.get("mode", ReasoningMode.LOW.value)
+    attempt_number = len(state.get("generation_attempts", [])) + 1
+    escalation_reason = state.get("escalation_reason") if selected_mode == ReasoningMode.HIGH.value else None
+    attempt_started = time.perf_counter()
     answer, usage = _call(
         state,
         "llm_service.generate_response_with_usage",
-        {"context_count": len(state["context"]), "query_chars": len(generation_query)},
+        {
+            "context_count": len(state["context"]),
+            "query_chars": len(generation_query),
+            "generation_policy": state.get("generation_policy", {}).get("profile"),
+            "attempt_number": attempt_number,
+            "escalation_reason": escalation_reason,
+            "extended_reasoning": True,
+            "reasoning_effort": selected_mode,
+            "completion_token_limit": state.get("generation_policy", {}).get("completion_token_limit"),
+        },
         lambda: llm_service.generate_response_with_usage(
             generation_query,
             state["context"],
-            reasoning_mode=state.get("mode", ReasoningMode.LOW.value),
+            thinking_mode=True,
+            reasoning_mode=selected_mode,
+            max_completion_tokens=state.get("generation_policy", {}).get("completion_token_limit"),
+            answer_instruction=state.get("generation_policy", {}).get("answer_instruction"),
         ),
-        lambda output: {"answer_chars": len(output[0] or ""), "usage": output[1] or {}},
+        lambda output: {
+            "answer_chars": len(output[0] or ""),
+            "usage": output[1] or {},
+            "retry_count": int((output[1] or {}).get("retry_count", 0)),
+        },
         node="generate",
     )
     state["answer"] = answer
+    attempt_usage = usage or {}
+    attempt_error = (answer or "").startswith("Error generating response:")
+    state.setdefault("generation_attempts", []).append({
+        "attempt": attempt_number,
+        "reasoning_mode": selected_mode,
+        "completion_token_limit": state.get("generation_policy", {}).get("completion_token_limit"),
+        "elapsed_seconds": round(time.perf_counter() - attempt_started, 6),
+        "usage": dict(attempt_usage),
+        "empty_response": not bool((answer or "").strip()),
+        "provider_error": attempt_error,
+        "escalation_reason": escalation_reason,
+    })
     state["usage"] = _merge_usage(state.get("usage", {}), usage)
     state["budget_used"] = state.get("budget_used", 0) + (usage or {}).get("completion_tokens", 0)
     if state["budget_used"] > settings.agent_token_budget:
@@ -317,27 +405,57 @@ def node_verify(state: ResearchState, config: RunnableConfig) -> ResearchState:
         verdict, usage = _call(
             state,
             "llm_service.citation_verifier",
-            {"context_count": len(state["context"]), "answer_chars": len(state.get("answer", ""))},
+            {
+                "context_count": len(state["context"]),
+                "answer_chars": len(state.get("answer", "")),
+                "generation_policy": "citation_verifier",
+                "extended_reasoning": False,
+                "completion_token_limit": 96,
+            },
             lambda: llm_service.generate_response_with_usage(
                 verification_input,
                 state["context"],
                 system_prompt=VERIFY_PROMPT,
+                thinking_mode=False,
                 reasoning_mode=ReasoningMode.LOW.value,
+                max_completion_tokens=96,
+                answer_instruction="Return only the exact compact verifier format requested: OK or UNSUPPORTED: [citation IDs].",
             ),
-            lambda output: {"verdict_chars": len(output[0] or ""), "usage": output[1] or {}},
+            lambda output: {
+                "verdict_chars": len(output[0] or ""),
+                "usage": output[1] or {},
+                "retry_count": int((output[1] or {}).get("retry_count", 0)),
+            },
             node="verify",
         )
         state["usage"] = _merge_usage(state.get("usage", {}), usage)
         state["budget_used"] = state.get("budget_used", 0) + (usage or {}).get("completion_tokens", 0)
-        text = (verdict or "").strip()
-        state["verified"] = text.upper() == "OK"
-        state["verification_note"] = text[:200]
+        parsed = _parse_verifier_response(verdict or "")
+        state["verified"] = parsed["verified"]
+        state["verification_status"] = parsed["status"]
+        state["verification_note"] = parsed["reason"]
+        # Add the semantic verifier result beside the service-call status, so
+        # evaluation distinguishes a successful API call from a valid verdict.
+        for call in reversed(state.get("call_log", [])):
+            if call.get("node") == "verify":
+                call["verification_status"] = parsed["status"]
+                call["verification_reason"] = parsed["reason"]
+                call["citation_ids"] = parsed["citation_ids"]
+                if parsed["status"] == "malformed":
+                    logger.warning("citation verifier returned malformed output: %r", (verdict or "")[:200])
+                break
     except Exception as exc:
         # _call records the verifier failure; the production path intentionally
         # fails open so evaluation can separately flag this as a verifier error.
         logger.warning("citation verifier failed: %s (failing open)", exc)
         state["verified"] = True
+        state["verification_status"] = "error_fail_open"
         state["verification_note"] = f"verifier error: {exc}"
+        for call in reversed(state.get("call_log", [])):
+            if call.get("node") == "verify":
+                call["verification_status"] = "error_fail_open"
+                call["verification_reason"] = str(exc)[:200]
+                break
     state.setdefault("tool_log", []).append("llm_service.citation_verifier")
     _record(state, "agent:verify", t0)
     logger.info("agent verification: verified=%s note=%s", state["verified"], state["verification_note"])
@@ -383,6 +501,43 @@ def node_approve(state: ResearchState, config: RunnableConfig) -> ResearchState:
     return state
 
 
+def _request_high_escalation(state: ResearchState, reason: str) -> bool:
+    if (
+        not settings.agent_high_reasoning_escalation
+        or state.get("escalation_used")
+        or state.get("mode") != ReasoningMode.LOW.value
+    ):
+        return False
+    state["escalation_used"] = True
+    state["escalation_reason"] = reason
+    state["mode"] = ReasoningMode.HIGH.value
+    logger.info("Escalating research generation to high reasoning: %s", reason)
+    return True
+
+
+def route_after_generate(state: ResearchState) -> str:
+    """Retry once at high effort if the initial low-effort call failed."""
+    answer = (state.get("answer") or "").strip()
+    failed = not answer or answer.startswith("Error generating response:")
+    if failed and _request_high_escalation(state, "low_generation_empty_or_error"):
+        return "generate"
+    if failed and state.get("mode") == ReasoningMode.HIGH.value:
+        state["answer"] = "I couldn't verify a reliable answer from the available documents. Please try again or consult the source records directly."
+        state["verified"] = False
+        state["verification_status"] = "generation_failed"
+        state["verification_note"] = "high-reasoning generation produced no usable answer"
+        return "approve"
+    return "verify"
+
+
+def route_after_verify(state: ResearchState) -> str:
+    """Escalate once when low-effort citations are rejected or malformed."""
+    if state.get("verification_status") in {"unsupported", "malformed"}:
+        if _request_high_escalation(state, f"low_verifier_{state['verification_status']}"):
+            return "generate"
+    return "approve"
+
+
 def route_after_approve(state: ResearchState) -> str:
     """Loop back to regeneration when a researcher rejects the draft."""
     return "end" if state.get("approved") else "generate"
@@ -397,8 +552,14 @@ _graph.add_node("approve", node_approve)
 _graph.add_edge(START, "classify")
 _graph.add_edge("classify", "retrieve")
 _graph.add_edge("retrieve", "generate")
-_graph.add_edge("generate", "verify")
-_graph.add_edge("verify", "approve")
+_graph.add_conditional_edges(
+    "generate", route_after_generate,
+    {"generate": "generate", "verify": "verify"},
+)
+_graph.add_conditional_edges(
+    "verify", route_after_verify,
+    {"generate": "generate", "approve": "approve"},
+)
 _graph.add_conditional_edges(
     "approve",
     route_after_approve,
@@ -454,7 +615,12 @@ def run_research(
             "thread_id": thread_id,
             "answer": result.get("answer", ""),
             "mode": result.get("mode"),
+            "generation_policy": result.get("generation_policy"),
             "verified": result.get("verified"),
+            "verification_status": result.get("verification_status"),
+            "generation_attempts": result.get("generation_attempts", []),
+            "escalation_used": result.get("escalation_used", False),
+            "escalation_reason": result.get("escalation_reason"),
             "verification_note": result.get("verification_note"),
             "sources": (result.get("context") or [])[:3],
             "tool_log": result.get("tool_log", []),
@@ -469,7 +635,12 @@ def run_research(
         "thread_id": thread_id,
         "answer": result.get("answer", ""),
         "mode": result.get("mode"),
+        "generation_policy": result.get("generation_policy"),
         "verified": result.get("verified"),
+        "verification_status": result.get("verification_status"),
+        "generation_attempts": result.get("generation_attempts", []),
+        "escalation_used": result.get("escalation_used", False),
+        "escalation_reason": result.get("escalation_reason"),
         "approved": result.get("approved"),
         "note": result.get("note"),
         "verification_note": result.get("verification_note"),
