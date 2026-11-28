@@ -4,6 +4,7 @@ An AI-powered chatbot application for tracing African American genealogical ance
 
 > **Runtime architecture (venv + Supabase):** the application no longer runs on Docker.
 > - **Backend:** FastAPI + Uvicorn running inside a Python **virtual environment (`venv`)**
+> - **Document processing:** Procrastinate worker runs as a separate process and stores durable jobs in the same Supabase PostgreSQL database
 > - **Database:** **Supabase** (managed PostgreSQL with `pgvector`) instead of a local Postgres container
 > - **LLM:** **DeepSeek API (primary)** or **Groq API (secondary)**
 > - **Frontend:** React dev server via `npm start`
@@ -12,6 +13,7 @@ An AI-powered chatbot application for tracing African American genealogical ance
 
 🔍 **Document Processing**
 - Upload and process PDF, DOCX, TXT, and JSON documents
+- Upload requests return promptly with a queued status; extraction and embeddings run in a durable PostgreSQL-backed worker
 - Automatic text extraction and chunking
 - **Semantic chunking option** (`SEMANTIC_CHUNKING=true`): split on headings/paragraph boundaries and prefix every chunk with a `Section: ...` breadcrumb, with overlap only inside a section — no mixing across heading boundaries
 - Footnote extraction and linking for DOCX documents
@@ -49,7 +51,7 @@ An AI-powered chatbot application for tracing African American genealogical ance
 
 ## Prerequisites
 
-- Python 3.10+
+- Python 3.11+
 - Node.js 18+ and npm
 - A [Supabase](https://supabase.com/) account and project (free tier is fine)
 - A DeepSeek API key (primary LLM)
@@ -66,6 +68,10 @@ genealogy_traceline/
 │   ├── backend/
 │   │   ├── requirements.txt
 │   │   ├── main.py             # FastAPI application
+│   │   ├── document_queue.py   # Procrastinate app + durable upload task
+│   │   ├── document_processing.py # Worker-side extraction/embedding/storage
+│   │   ├── run_document_worker.py # Separate worker process entry point
+│   │   ├── requeue_stale_document_jobs.py # Recovery for commit/enqueue gap
 │   │   ├── config.py           # Configuration (reads .env)
 │   │   ├── database.py         # SQLAlchemy models
 │   │   ├── document_processor.py # Document processing
@@ -132,6 +138,16 @@ Edit `.env`:
 # Copy this from: Supabase Dashboard → Project Settings → Database → Connection string
 DATABASE_URL=postgresql://postgres.<PROJECT_REF>:<DB_PASSWORD>@aws-0-<REGION>.pooler.supabase.com:5432/postgres
 
+# Small per-process pools; API and worker share the 60-connection budget.
+DATABASE_POOL_SIZE=3
+DATABASE_MAX_OVERFLOW=1
+DOCUMENT_QUEUE_POOL_MIN_SIZE=1
+DOCUMENT_QUEUE_POOL_MAX_SIZE=2
+DOCUMENT_WORKER_CONCURRENCY=1
+DOCUMENT_JOB_MAX_ATTEMPTS=3
+DOCUMENT_JOB_RETRY_WAIT_SECONDS=5
+DOCUMENT_STALE_QUEUE_MINUTES=10
+
 # ---- LLM provider: deepseek (primary) or groq (secondary) ----
 LLM_PROVIDER=deepseek
 
@@ -196,9 +212,35 @@ cd app/backend
 uvicorn main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-The backend verifies/creates tables on startup and runs at `http://localhost:8000` (interactive docs at `/docs`).
+The backend runs at `http://localhost:8000` (interactive docs at `/docs`). It continues to verify/create application tables on startup, but does **not** create or migrate Procrastinate's queue schema automatically.
 
-### 5. Start the Frontend
+### 5. Set Up and Run the Document Worker
+
+Install the pinned Procrastinate 3.12.0 dependency with the rest of `requirements.txt`. From `app/backend`, apply Procrastinate's supported versioned schema migration once:
+
+```bash
+procrastinate --app=document_queue.app schema --apply
+```
+
+Then run the worker in a second terminal, separately from Uvicorn:
+
+```bash
+python run_document_worker.py
+```
+
+The upload API validates and saves the file, commits a document row with `queued` status, and enqueues only its document ID. The worker opens its own SQLAlchemy session and performs extraction, chunking, embedding, footnote linking, ancestry extraction, and database writes. The browser polls `GET /api/documents/{document_id}/status` every two seconds and stops on completion or failure. Jobs use Procrastinate's durable queue, with at most three total attempts for transient errors and a per-document lock. Permanent failures show a short safe message; status responses do not return stack traces, credentials, or document contents.
+
+If the API crashes after committing a document row but before enqueueing its job, run this recovery command from `app/backend` (or schedule it as an operator task):
+
+```bash
+python requeue_stale_document_jobs.py
+```
+
+The recovery script considers only queued rows older than `DOCUMENT_STALE_QUEUE_MINUTES`; Procrastinate's queueing lock prevents a duplicate waiting job for the same document. API and worker processes must access the same upload path. Local disk is suitable only when they share a host; multi-host deployment needs shared durable storage such as an object store.
+
+**Connection budget:** each API process allows at most four SQLAlchemy connections and two queue connections. Each worker process allows at most four SQLAlchemy connections and two queue connections. With one API process and one worker, the application ceiling is about 12 connections, plus the optional Azure dual-write pool and other services. Recalculate as process counts change and monitor `pg_stat_activity`; do not increase pool sizes based on a single connection snapshot.
+
+### 6. Start the Frontend
 
 ```bash
 cd app/frontend
@@ -309,11 +351,12 @@ Notes:
 
 ### Documents
 
-- **POST** `/api/documents/upload` - Upload a document
+- **POST** `/api/documents/upload` - Validate, save, and queue a document (HTTP 202)
   ```bash
   curl -F "file=@document.pdf" -F "document_type=journal" http://localhost:8000/api/documents/upload
   ```
 
+- **GET** `/api/documents/{document_id}/status` - Poll safe queued/processing/completed/failed status
 - **GET** `/api/documents/list` - List all documents
 - **GET** `/api/documents/{document_id}` - Get document details
 - **GET** `/api/documents/{document_id}/footnotes` - Get document footnotes
@@ -350,7 +393,7 @@ Notes:
 2. Select document type (Journal or Application)
 3. Choose a PDF, DOCX, TXT, or JSON file
    - DOCX files will automatically extract and link footnotes to relevant text chunks
-4. Click "Upload Document"
+4. Click "Upload Document"; the API returns once the upload is queued, and the page shows worker progress until it completes or fails.
 
 > By default, documents are processed with the fast **direct pipeline** (regex entity extraction + Ollama embeddings). To use the DeepSeek agent instead, set `USE_AGENT_PROCESSING=true` in `.env` and restart the backend.
 
@@ -484,6 +527,8 @@ The initial `/research` response includes `status: "pending_approval"`, the draf
 **Checkpoint limitation:** the graph currently uses LangGraph `MemorySaver`, and the pending review card is held in React state. A backend restart loses paused graph state, and a browser refresh loses the UI's pending `thread_id`. For durable production reviews across restarts or multiple backend workers, use a persistent LangGraph checkpointer and persist pending review records in the application.
 
 If the LangGraph request raises an exception, the endpoint falls back to direct RAG; that fallback response does not pause for human approval, and the UI displays a notice. Every agent run is logged to `rag_summary.json` with per-node timings and tool calls, like `/ask`.
+
+LangGraph query events also include an `agent_diagnostics` object with one entry per generation attempt: mode, elapsed time, completion-token cap, usage, a capped draft preview, verifier status/reason, unsupported citation IDs/categories, capped raw verifier response, and escalation reason. Draft and verifier previews are capped at 1,200 characters and include truncation metadata. Retrieved source references are capped at 30 and contain IDs and page/chunk numbers only; passage and footnote text are excluded. The verifier emits a compact verdict that separately identifies unsupported citation references and unsupported factual claims. A malformed verdict remains unverified, and the logs only assign a failure category when the verifier explicitly reports it. The evaluation JSONL includes those attempt details and summary counts by verifier outcome, unsupported category, and escalation reason. These logs aid diagnosis but the bounded draft preview may still contain document-derived information, so apply the project’s normal access and retention controls to `rag_summary.json`.
 
 ### Agent evaluation
 

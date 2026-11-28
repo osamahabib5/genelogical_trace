@@ -205,6 +205,7 @@ def log_rag_event(
     reasoning_mode: Optional[str] = None,
     generation_policy: Optional[Dict[str, Any]] = None,
     completion_token_limit: Optional[int] = None,
+    agent_diagnostics: Optional[Dict[str, Any]] = None,
     json_path: Optional[Union[str, Path]] = None,
 ) -> None:
     """Append one event object to the RAG summary JSON Lines file.
@@ -263,6 +264,7 @@ def log_rag_event(
         "reasoning_mode": reasoning_mode,
         "generation_policy": generation_policy,
         "completion_token_limit": completion_token_limit,
+        "agent_diagnostics": agent_diagnostics,
     }
 
     path = Path(json_path) if json_path else DEFAULT_JSON_PATH
@@ -316,6 +318,7 @@ def rag_event_context(
         "reasoning_mode": None,
         "generation_policy": None,
         "completion_token_limit": None,
+        "agent_diagnostics": None,
     }
     try:
         yield event

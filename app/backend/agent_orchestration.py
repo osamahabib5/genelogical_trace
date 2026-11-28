@@ -38,6 +38,8 @@ from llm_service import (
 logger = logging.getLogger(__name__)
 
 TOTAL_STEPS = 6  # escalation is conditional; normal runs still use five nodes
+DIAGNOSTIC_TEXT_MAX_CHARS = 1200
+DIAGNOSTIC_SOURCE_MAX_ITEMS = 30
 
 
 def _console(step: int, name: str, detail: str) -> None:
@@ -74,32 +76,102 @@ class ResearchState(TypedDict, total=False):
     approval_log: List[Dict[str, Any]]
 
 
-VERIFY_PROMPT = """You are a strict citation auditor for a genealogy archive.
+VERIFY_PROMPT = """You are a strict evidence auditor for a genealogy archive.
 
-Given a draft answer and the retrieved document context below, reply with
-exactly `OK` if every citation is supported. Otherwise reply with
-`UNSUPPORTED: [N], [M]`, listing only unsupported citation IDs. If unsupported
-claims have no citation IDs, reply `UNSUPPORTED: none`.
+Check the draft against the retrieved context. Reply with exactly one line in
+one of these formats:
+OK
+UNSUPPORTED: citations=[117,118]; claims=no
+UNSUPPORTED: citations=none; claims=yes
+UNSUPPORTED: citations=[117]; claims=yes
 
-Do not add commentary or any other text."""
+List only citation IDs that are unsupported by the context. Set claims=yes
+only when at least one factual answer claim is unsupported; otherwise use no.
+Use citations=none when no citation reference is unsupported. If the answer is
+unsupported but neither category can be determined, return MALFORMED. Do not
+include explanation or any other text."""
+
+
+def _capped_log_text(value: Any, limit: int = DIAGNOSTIC_TEXT_MAX_CHARS) -> Dict[str, Any]:
+    """Return a control-character-cleaned diagnostic preview with truncation metadata."""
+    text = str(value or "").replace("\x00", "")
+    truncated = len(text) > limit
+    return {"text": text[:limit], "truncated": truncated, "original_chars": len(text)}
+
+
+def _retrieved_source_refs(context: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Expose retrieval identifiers only; never copy passage or footnote text to logs."""
+    refs = []
+    for item in context or []:
+        if not isinstance(item, dict):
+            continue
+        ref = {}
+        for key in ("chunk_id", "document_id", "chunk_number", "page_number", "person_id"):
+            value = item.get(key)
+            if isinstance(value, (str, int, uuid.UUID)):
+                ref[key] = str(value) if isinstance(value, uuid.UUID) else value
+        if not ref.get("chunk_id") and isinstance(item.get("id"), (str, int, uuid.UUID)):
+            record_id = item["id"]
+            ref["record_id"] = str(record_id) if isinstance(record_id, uuid.UUID) else record_id
+        if ref:
+            refs.append(ref)
+    return {
+        "items": refs[:DIAGNOSTIC_SOURCE_MAX_ITEMS],
+        "total_count": len(refs),
+        "truncated": len(refs) > DIAGNOSTIC_SOURCE_MAX_ITEMS,
+    }
 
 
 def _parse_verifier_response(raw: str) -> Dict[str, Any]:
     """Normalize the verifier's compact protocol without accepting ambiguity."""
     text = (raw or "").strip()
     if text == "OK":
-        return {"status": "supported", "verified": True, "citation_ids": [], "reason": "OK"}
+        return {"status": "supported", "verified": True, "citation_ids": [], "unsupported_categories": [], "reason": "all cited claims supported"}
+
+    structured = re.fullmatch(
+        r"UNSUPPORTED:\s*citations\s*=\s*(none|\[\s*\d+(?:\s*,\s*\d+)*\s*\])\s*;\s*claims\s*=\s*(yes|no)",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if structured:
+        citation_payload, claims_value = structured.groups()
+        ids = re.findall(r"\d+", citation_payload)
+        ids = list(dict.fromkeys(ids))
+        categories = []
+        if ids:
+            categories.append("unsupported_citations")
+        if claims_value.lower() == "yes":
+            categories.append("unsupported_content")
+        if not categories:
+            return {
+                "status": "malformed", "verified": False, "citation_ids": [],
+                "unsupported_categories": [], "reason": "unsupported verdict named no unsupported category",
+            }
+        reasons = []
+        if ids:
+            reasons.append("unsupported citation IDs: " + ", ".join(ids))
+        if claims_value.lower() == "yes":
+            reasons.append("one or more factual claims are unsupported")
+        return {
+            "status": "unsupported", "verified": False, "citation_ids": ids,
+            "unsupported_categories": categories,
+            "reason": "; ".join(reasons),
+        }
+
+    if text.upper() == "MALFORMED":
+        return {"status": "malformed", "verified": False, "citation_ids": [], "unsupported_categories": [], "reason": "verifier explicitly reported malformed/ambiguous evidence"}
 
     match = re.fullmatch(r"UNSUPPORTED:\s*(.+)", text, flags=re.IGNORECASE)
     if not match:
         return {
             "status": "malformed", "verified": False, "citation_ids": [],
+            "unsupported_categories": [],
             "reason": f"malformed verifier response: {text[:160]}",
         }
 
     payload = match.group(1).strip()
     if payload.lower() == "none":
-        return {"status": "unsupported", "verified": False, "citation_ids": [], "reason": "UNSUPPORTED: none"}
+        return {"status": "unsupported", "verified": False, "citation_ids": [], "unsupported_categories": ["unspecified_unsupported"], "reason": "legacy unsupported verdict did not identify a category"}
 
     ids = []
     for item in payload.split(","):
@@ -108,6 +180,7 @@ def _parse_verifier_response(raw: str) -> Dict[str, Any]:
         if not citation_match:
             return {
                 "status": "malformed", "verified": False, "citation_ids": [],
+                "unsupported_categories": [],
                 "reason": f"malformed verifier response: {text[:160]}",
             }
         citation_id = citation_match.group(1) or citation_match.group(2)
@@ -117,10 +190,11 @@ def _parse_verifier_response(raw: str) -> Dict[str, Any]:
     if not ids:
         return {
             "status": "malformed", "verified": False, "citation_ids": [],
+            "unsupported_categories": [],
             "reason": f"malformed verifier response: {text[:160]}",
         }
     normalized = "UNSUPPORTED: " + ", ".join(f"[{citation_id}]" for citation_id in ids)
-    return {"status": "unsupported", "verified": False, "citation_ids": ids, "reason": normalized}
+    return {"status": "unsupported", "verified": False, "citation_ids": ids, "unsupported_categories": ["unsupported_citations"], "reason": normalized}
 
 
 def _db(config: RunnableConfig):
@@ -381,11 +455,20 @@ def node_generate(state: ResearchState, config: RunnableConfig) -> ResearchState
         "reasoning_mode": selected_mode,
         "completion_token_limit": state.get("generation_policy", {}).get("completion_token_limit"),
         "elapsed_seconds": round(time.perf_counter() - attempt_started, 6),
+        "total_elapsed_seconds": round(time.perf_counter() - attempt_started, 6),
         "usage": dict(attempt_usage),
         "empty_response": not bool((answer or "").strip()),
         "provider_error": attempt_error,
         "escalation_reason": escalation_reason,
+        "draft_answer": _capped_log_text(answer),
+        "verifier_status": None,
+        "unsupported_citation_ids": [],
+        "unsupported_categories": [],
+        "verifier_response": None,
+        "verifier_reason": None,
     })
+    if state.get("pending_escalation_reason"):
+        state["generation_attempts"][-1]["escalation_reason"] = state["pending_escalation_reason"]
     state["usage"] = _merge_usage(state.get("usage", {}), usage)
     state["budget_used"] = state.get("budget_used", 0) + (usage or {}).get("completion_tokens", 0)
     if state["budget_used"] > settings.agent_token_budget:
@@ -415,6 +498,8 @@ def node_verify(state: ResearchState, config: RunnableConfig) -> ResearchState:
     verification_input = (
         f"QUESTION: {state['query']}\n\nDRAFT ANSWER:\n{state.get('answer', '')}"
     )
+    verdict = ""
+    usage: Dict[str, Any] = {}
     try:
         verdict, usage = _call(
             state,
@@ -433,7 +518,7 @@ def node_verify(state: ResearchState, config: RunnableConfig) -> ResearchState:
                 thinking_mode=False,
                 reasoning_mode=ReasoningMode.LOW.value,
                 max_completion_tokens=96,
-                answer_instruction="Return only the exact compact verifier format requested: OK or UNSUPPORTED: [citation IDs].",
+                answer_instruction="Return only the exact compact verifier format requested: OK or UNSUPPORTED: citations=[IDs|none]; claims=yes|no.",
             ),
             lambda output: {
                 "verdict_chars": len(output[0] or ""),
@@ -448,6 +533,17 @@ def node_verify(state: ResearchState, config: RunnableConfig) -> ResearchState:
         state["verified"] = parsed["verified"]
         state["verification_status"] = parsed["status"]
         state["verification_note"] = parsed["reason"]
+        attempt = (state.get("generation_attempts") or [{}])[-1]
+        attempt["verifier_status"] = parsed["status"]
+        attempt["verifier_elapsed_seconds"] = round(time.perf_counter() - t0, 6)
+        attempt["total_elapsed_seconds"] = round(
+            float(attempt.get("elapsed_seconds", 0)) + attempt["verifier_elapsed_seconds"], 6
+        )
+        attempt["verifier_usage"] = dict(usage or {})
+        attempt["unsupported_citation_ids"] = parsed["citation_ids"]
+        attempt["unsupported_categories"] = parsed.get("unsupported_categories", [])
+        attempt["verifier_response"] = _capped_log_text(verdict)
+        attempt["verifier_reason"] = parsed["reason"]
         if (
             parsed["status"] in {"unsupported", "malformed"}
             and state.get("mode") == ReasoningMode.LOW.value
@@ -455,6 +551,7 @@ def node_verify(state: ResearchState, config: RunnableConfig) -> ResearchState:
             and not state.get("escalation_used")
         ):
             state["pending_escalation_reason"] = f"low_verifier_{parsed['status']}"
+            attempt["escalation_reason"] = state["pending_escalation_reason"]
         # Add the semantic verifier result beside the service-call status, so
         # evaluation distinguishes a successful API call from a valid verdict.
         for call in reversed(state.get("call_log", [])):
@@ -462,6 +559,7 @@ def node_verify(state: ResearchState, config: RunnableConfig) -> ResearchState:
                 call["verification_status"] = parsed["status"]
                 call["verification_reason"] = parsed["reason"]
                 call["citation_ids"] = parsed["citation_ids"]
+                call["unsupported_categories"] = parsed.get("unsupported_categories", [])
                 if parsed["status"] == "malformed":
                     logger.warning("citation verifier returned malformed output: %r", (verdict or "")[:200])
                 break
@@ -472,6 +570,17 @@ def node_verify(state: ResearchState, config: RunnableConfig) -> ResearchState:
         state["verified"] = True
         state["verification_status"] = "error_fail_open"
         state["verification_note"] = f"verifier error: {exc}"
+        attempt = (state.get("generation_attempts") or [{}])[-1]
+        attempt["verifier_status"] = "verifier_error"
+        attempt["verifier_elapsed_seconds"] = round(time.perf_counter() - t0, 6)
+        attempt["total_elapsed_seconds"] = round(
+            float(attempt.get("elapsed_seconds", 0)) + attempt["verifier_elapsed_seconds"], 6
+        )
+        attempt["verifier_usage"] = dict(usage or {})
+        attempt["unsupported_citation_ids"] = []
+        attempt["unsupported_categories"] = []
+        attempt["verifier_response"] = _capped_log_text(verdict)
+        attempt["verifier_reason"] = f"verifier call failed ({type(exc).__name__})"
         for call in reversed(state.get("call_log", [])):
             if call.get("node") == "verify":
                 call["verification_status"] = "error_fail_open"
@@ -549,6 +658,8 @@ def node_escalate(state: ResearchState, config: RunnableConfig) -> ResearchState
         state["escalation_committed"] = True
         state["escalation_reason"] = reason or "unspecified_low_effort_failure"
         state["mode"] = ReasoningMode.HIGH.value
+        if state.get("generation_attempts"):
+            state["generation_attempts"][-1]["escalation_reason"] = state["escalation_reason"]
         logger.info("Escalating research generation to high reasoning: %s", state["escalation_reason"])
     else:
         # Defensive terminal condition: routing should never send a used or
@@ -654,6 +765,7 @@ def run_research(
             "verified": result.get("verified"),
             "verification_status": result.get("verification_status"),
             "generation_attempts": result.get("generation_attempts", []),
+            "retrieved_source_refs": _retrieved_source_refs(result.get("context") or []),
             "escalation_used": result.get("escalation_used", False),
             "escalation_reason": result.get("escalation_reason"),
             "verification_note": result.get("verification_note"),
@@ -674,6 +786,7 @@ def run_research(
         "verified": result.get("verified"),
         "verification_status": result.get("verification_status"),
         "generation_attempts": result.get("generation_attempts", []),
+        "retrieved_source_refs": _retrieved_source_refs(result.get("context") or []),
         "escalation_used": result.get("escalation_used", False),
         "escalation_reason": result.get("escalation_reason"),
         "approved": result.get("approved"),

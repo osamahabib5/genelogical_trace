@@ -147,7 +147,13 @@ class QueryHistory(Base):
 
 
 # Create engine
-engine = create_engine(settings.database_url)
+engine = create_engine(
+    settings.database_url,
+    pool_pre_ping=True,
+    pool_size=settings.database_pool_size,
+    max_overflow=settings.database_max_overflow,
+    echo=False,
+)
 
 # Create session factory
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
@@ -156,7 +162,13 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 azure_engine = None
 AzureSessionLocal = None
 if settings.azure_postgres_connection_string:
-    azure_engine = create_engine(settings.azure_postgres_connection_string)
+    azure_engine = create_engine(
+        settings.azure_postgres_connection_string,
+        pool_pre_ping=True,
+        pool_size=settings.database_pool_size,
+        max_overflow=settings.database_max_overflow,
+        echo=False,
+    )
     AzureSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=azure_engine)
 
 

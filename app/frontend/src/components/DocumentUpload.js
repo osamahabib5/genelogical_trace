@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import axios from 'axios';
 import './DocumentUpload.css';
 
@@ -10,7 +10,57 @@ function DocumentUpload({ apiUrl, onDocumentUploaded }) {
   const [result, setResult] = useState(null);
   const [error, setError] = useState('');
   const [dragOver, setDragOver] = useState(false);
+  const [processingDocumentId, setProcessingDocumentId] = useState(null);
+  const [processingStatus, setProcessingStatus] = useState(null);
   const fileInputRef = useRef(null);
+  const onDocumentUploadedRef = useRef(onDocumentUploaded);
+
+  useEffect(() => {
+    onDocumentUploadedRef.current = onDocumentUploaded;
+  }, [onDocumentUploaded]);
+
+  useEffect(() => {
+    if (!processingDocumentId) return undefined;
+    let active = true;
+    let timer;
+
+    const pollStatus = async () => {
+      try {
+        const response = await axios.get(
+          `${apiUrl}/documents/${processingDocumentId}/status`,
+          { timeout: 15000 }
+        );
+        if (!active) return;
+        const nextStatus = response.data;
+        setProcessingStatus(nextStatus);
+        setResult((current) => ({ ...(current || {}), ...nextStatus }));
+
+        if (nextStatus.status === 'completed' || nextStatus.status === 'failed') {
+          setProcessingDocumentId(null);
+          if (nextStatus.status === 'failed') {
+            setError(nextStatus.error || 'Document processing failed.');
+          } else if (onDocumentUploadedRef.current) {
+            onDocumentUploadedRef.current();
+          }
+          return;
+        }
+      } catch (_err) {
+        if (active) {
+          setProcessingStatus((current) => ({
+            ...(current || {}),
+            pollingMessage: 'Checking processing status…'
+          }));
+        }
+      }
+      if (active) timer = setTimeout(pollStatus, 2000);
+    };
+
+    pollStatus();
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [processingDocumentId, apiUrl]);
 
   const VALID_TYPES = ['.pdf', '.docx', '.txt', '.json'];
   const MAX_SIZE_MB = 100;
@@ -73,6 +123,7 @@ function DocumentUpload({ apiUrl, onDocumentUploaded }) {
     setProgress(0);
     setResult(null);
     setError('');
+    setProcessingStatus(null);
 
     try {
       const formData = new FormData();
@@ -84,7 +135,7 @@ function DocumentUpload({ apiUrl, onDocumentUploaded }) {
         formData,
         {
           headers: { 'Content-Type': 'multipart/form-data' },
-          timeout: 600000, // 10 minutes for large files
+          timeout: 120000, // only transfer + queue insertion; processing runs in the worker
           onUploadProgress: (progressEvent) => {
             const pct = Math.round(
               (progressEvent.loaded * 100) / progressEvent.total
@@ -95,13 +146,17 @@ function DocumentUpload({ apiUrl, onDocumentUploaded }) {
       );
 
       setResult(response.data);
+      setProcessingStatus(response.data);
+      setProcessingDocumentId(response.data.document_id);
       setFile(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
 
       if (onDocumentUploaded) onDocumentUploaded();
 
     } catch (err) {
-      setError(`❌ Upload failed: ${err.response?.data?.detail || err.message}`);
+      const detail = err.response?.data?.detail;
+      const message = typeof detail === 'string' ? detail : detail?.message || err.message;
+      setError(`❌ Upload failed: ${message}`);
     } finally {
       setUploading(false);
       setProgress(0);
@@ -195,7 +250,7 @@ function DocumentUpload({ apiUrl, onDocumentUploaded }) {
               <p className="progress-text">
                 {progress < 100
                   ? `Uploading... ${progress}%`
-                  : '⚙️ Processing document, extracting embeddings and footnotes...'}
+                  : 'Queueing document for background processing...'}
               </p>
             </div>
           )}
@@ -205,7 +260,7 @@ function DocumentUpload({ apiUrl, onDocumentUploaded }) {
             disabled={!file || uploading}
             className="upload-button"
           >
-            {uploading ? '⏳ Processing...' : '📤 Upload Document'}
+            {uploading ? '⏳ Uploading...' : '📤 Upload Document'}
           </button>
         </form>
 
@@ -215,27 +270,38 @@ function DocumentUpload({ apiUrl, onDocumentUploaded }) {
         {/* Success result */}
         {result && (
           <div className="success-result">
-            <h3>✅ Upload Successful</h3>
-            <div className="result-stats">
+            <h3>
+              {processingStatus?.status === 'completed' ? '✅ Processing Complete' :
+               processingStatus?.status === 'failed' ? '❌ Processing Failed' :
+               '📥 Upload Accepted'}
+            </h3>
+            {processingStatus?.status !== 'completed' && processingStatus?.status !== 'failed' && (
+              <p>
+                {processingStatus?.stage || 'Waiting for worker'}
+                {Number.isFinite(processingStatus?.progress) ? ` (${processingStatus.progress}%)` : ''}
+              </p>
+            )}
+            {processingStatus?.status === 'completed' && <div className="result-stats">
               <div className="stat">
                 <span className="stat-value">{result.chunks}</span>
                 <span className="stat-label">Chunks</span>
               </div>
               <div className="stat">
-                <span className="stat-value">{result.footnotes_extracted || 0}</span>
+                <span className="stat-value">{result.footnotes ?? result.footnotes_extracted ?? 0}</span>
                 <span className="stat-label">Footnotes</span>
               </div>
               <div className="stat">
-                <span className="stat-value">{result.footnotes_linked_to_chunks || 0}</span>
+                <span className="stat-value">{result.footnotes_linked_to_chunks ?? result.footnotes ?? 0}</span>
                 <span className="stat-label">Linked</span>
               </div>
               <div className="stat">
                 <span className="stat-value">{result.embedding_errors || 0}</span>
                 <span className="stat-label">Errors</span>
               </div>
-            </div>
+            </div>}
             <p className="result-title">📄 {result.title}</p>
             <p className="result-id">Document ID: {result.document_id}</p>
+            {result.job_id && <p className="result-id">Processing job: {result.job_id}</p>}
           </div>
         )}
 

@@ -10,7 +10,7 @@ This document provides a high‑level description of the main components and dat
 - **Location:** `app/backend/`
 - **Entry point:** `main.py` - configures FastAPI, mounts routers and database dependency.
 - **Routes:**
-  - `routes/documents.py` handles document upload, listing, retrieval and deletion.
+  - `routes/documents.py` validates and saves uploads, returns HTTP 202, exposes status polling, and handles listing/retrieval/deletion.
   - `routes/queries.py` handles search, chat (`/ask`), the LangGraph research agent (`/research`), person/family lookups and history.
 - **Services:**
   - `document_processor.py` handles ingestion, text extraction, chunking and entity extraction.
@@ -19,6 +19,7 @@ This document provides a high‑level description of the main components and dat
   - `llm_service.py` is responsible for generating chatbot responses using the selected language model — **DeepSeek** by default (primary), with **Groq** as secondary.
   - `agent_orchestration.py` builds the multi-step LangGraph research agent (`/research`) on top of the services above — classify → retrieve → generate → verify → approve.
   - `answer_verifier.py` runs the post-generation honesty audit on `/ask` — a second LLM pass that replaces unsupported (hallucinated / instruction-injected) drafts with an honest refusal.
+  - `document_queue.py` registers the Procrastinate app and document job; `document_processing.py` runs extraction, chunking, embeddings, footnote linking, ancestry extraction, and idempotent storage in the worker.
 - **Database models:**
   - Defined in `database.py` (e.g. `Document`, `Chunk`, `AncestryRecord`, `QueryHistory`).
   - Database connection via SQLAlchemy and a `SessionLocal` factory.
@@ -135,6 +136,7 @@ The application runs as plain local processes — no Docker:
 - **Generation policy and telemetry:** `classify_generation_policy()` lives in `llm_service.py`. `/ask` and LangGraph pass its per-call policy to provider adapters; call traces and `agent_evaluation.py` output record the selected profile and token cap. DeepSeek reasoning tokens count against the same 4,096-token completion allowance, and an empty response triggers at most one no-reasoning retry. The evaluator separately records generation, verification, judge, and total retry counts. The judge uses a separate no-reasoning 512-token cap.
 - **Verifier and latency diagnostics:** verifier call traces distinguish provider-call success from the semantic verdict, and preserve a capped malformed response for debugging. Evaluation rows record summed per-node seconds for classify, retrieve, generate, verify, and approve; the summary averages each node across runs that reached it. Repeated nodes, such as human-requested revisions, are summed per run. These measurements help identify whether model generation, retrieval/embedding, verification, or another stage dominates latency.
 - **Low-first escalation:** enabled by `AGENT_HIGH_REASONING_ESCALATION` (default true). A dedicated `escalate` node commits mode, reason, and the one-time-used flag; conditional route functions only inspect committed state. Escalation retains the selected completion cap and context, and does not repeat retrieval. Verifier errors do not trigger escalation; the existing fail-open behavior remains. DeepSeek reasoning tokens share the completion allowance, so a high-effort fallback may trade more latency/cost for potential answer recovery; evaluation records per-attempt mode, elapsed time, tokens, and estimated cost to measure that trade-off. Evaluation path metrics include the optional escalation node.
+- **Escalation diagnostics and privacy:** every attempt stores a 1,200-character-capped draft and verifier-response preview, explicit truncation metadata, mode, cap, latency, usage, verifier status/reason, and escalation reason. The verifier protocol distinguishes unsupported citation IDs from unsupported factual claims; malformed output remains unverified, and legacy/ambiguous output is not assigned an invented category. `rag_summary.json` and agent evaluation rows include only up to 30 retrieved chunk/document/record identifiers and page/chunk numbers, never passage or footnote text. Evaluation summaries count verifier outcomes, explicit unsupported categories, and escalation reasons. Because the draft preview may still contain document-derived content, protect these logs with normal access and retention controls.
 
 ### 1.7 Document Chunking (fixed vs. semantic)
 - **Location:** `document_processor.py` (behind `SEMANTIC_CHUNKING` in `.env` / `config.py`).
@@ -161,11 +163,26 @@ The application runs as plain local processes — no Docker:
 - **Trade-offs:** plus — zero new infrastructure (Postgres FTS lives in the same Supabase instance), ~1–5 ms added latency, no token cost, ingestion unchanged (generated column). Minus — `ts_rank` is term-frequency based, not literal BM25 (true BM25 would need OpenSearch/ParadeDB), and both legs share one database, so hybrid cannot mask a broken vector index.
 - **Decision (measured):** A/B on the 23-question set fixed the exact-name questions (Q13 rubric 0→2) and lifted faithfulness 0.856→0.923, but regressed multi-hop/numeric questions (Q11, Q19, Q22) and average rubric 1.609→1.478 — so the default is vector-only (`HYBRID_SEARCH=false`); the hybrid path stays available behind the flag. Next: weighted RRF, query-type gating, then a cross-encoder reranker.
 
+### 1.11 Durable asynchronous document ingestion (Procrastinate)
+- **Queue:** `document_queue.py` uses Procrastinate 3.12.0 with its async Psycopg 3 connector and the existing `DATABASE_URL`/Supabase PostgreSQL database. Procrastinate's own versioned schema is required; it is not a hand-written job table and is not applied automatically by FastAPI startup.
+- **Upload/API role:** `POST /api/documents/upload` keeps the extension, size, and magic-byte checks, stores the original file, commits a document row with `queued` status, then enqueues only the document ID. It returns HTTP 202 and a job ID. Queue submission follows the application-row commit, so an API crash in that small gap can leave a queued row; `requeue_stale_document_jobs.py` provides recovery. A per-document Procrastinate queueing lock prevents duplicate waiting jobs.
+- **Worker role:** `run_document_worker.py` is a separate process. Each task opens short-lived SQLAlchemy sessions; it never receives a request session or `UploadFile`. The direct pipeline embeds before opening the final write transaction, then deletes old footnotes/chunks/ancestry and inserts replacements atomically. The optional `USE_AGENT_PROCESSING` path is retained and clears previous rows before invoking its existing agent storage tool, so a retry does not append duplicate ancestry records.
+- **Status and errors:** metadata records `queued`, `processing`, `completed`, or `failed`, plus stage/progress, job ID, and a short safe error. `GET /api/documents/{id}/status` exposes only those fields and result counts. The React uploader polls every two seconds and stops on terminal status. Stack traces, secrets, and document contents are not in this response.
+- **Retries:** only recognized transient network/provider/PostgreSQL failures are wrapped in the task's `RetryStrategy`; default is three total attempts with exponential wait. Invalid files and other permanent failures are marked failed and are not retried. Task logs include job/document IDs, attempt, status, exception type, and elapsed time, not document text or credentials.
+- **Connection budget:** SQLAlchemy pools are configurable and default to size 3 + overflow 1 per process; queue pools default to min 1 / max 2. Worker concurrency defaults to 1. One API process plus one worker therefore permits about 12 application connections at the configured ceilings (excluding optional Azure dual-write and other clients), within the observed database cap of 60. Recalculate if process counts or services change; a `pg_stat_activity` snapshot is not a sizing guarantee.
+- **Storage limitation:** local upload paths work only when API and worker share a host/filesystem. Multi-host deployments must move uploads to shared durable object storage and pass a storage key to the worker.
+- **Operator commands** (run from `app/backend`, after installing requirements):
+  ```bash
+  procrastinate --app=document_queue.app schema --apply
+  python run_document_worker.py
+  python requeue_stale_document_jobs.py
+  ```
+
 ## 2. Data Flow
 
 1. **Document ingestion:**
-   - User uploads a file via frontend or curl.
-   - Backend route `POST /api/documents/upload` uses `DocumentProcessor` to extract text, break it into chunks (fixed window or semantic, per `SEMANTIC_CHUNKING`), compute embeddings, and insert both the text and vectors into the database. Genealogical entities are also extracted and stored as `AncestryRecord` entries.
+   - User uploads a file via frontend or curl; the API validates it, saves it, records `queued`, and enqueues a document ID in Procrastinate, returning HTTP 202.
+   - A separate worker loads the file and runs `DocumentProcessor`, chunking (fixed or semantic), embedding, footnote linking, and ancestry extraction. It commits new direct-pipeline rows atomically and publishes status for frontend polling.
 
 2. **Semantic search and chatbot queries:**
    - When a query is received (`/search` or `/ask`), the backend obtains an embedding for the query text.

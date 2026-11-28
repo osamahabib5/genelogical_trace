@@ -8,8 +8,6 @@ import logging
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
 
 # Make app-level INFO logs (pipeline steps, embeddings, entity extraction)
 # visible in the uvicorn console.
@@ -20,17 +18,8 @@ logging.basicConfig(
 
 from config import settings
 from routes import documents, queries
-from database import Base
-
-
-# Initialize database
-engine = create_engine(
-    settings.database_url,
-    pool_pre_ping=True,
-    echo=False
-)
-
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+from database import Base, engine
+from document_queue import app as document_queue_app
 
 
 @asynccontextmanager
@@ -39,7 +28,10 @@ async def lifespan(app: FastAPI):
     print("Starting up - creating database tables...")
     Base.metadata.create_all(bind=engine)
     print("Database tables created/verified")
-    yield
+    # Open the queue connector so API requests can defer jobs. The worker is a
+    # separate process; queue schema migrations are always run explicitly.
+    async with document_queue_app.open_async():
+        yield
     # Shutdown
     print("Shutting down...")
 

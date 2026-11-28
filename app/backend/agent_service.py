@@ -40,11 +40,11 @@ class DataCleaningTool(BaseTool):
                 result = self._clean_json_data(parsed_data)
             else:
                 result = self._clean_text_data(data)
-            print(f"[LANGCHAIN TOOL] data_cleaner output: {result[:150]}")
+            logger.info("[LANGCHAIN TOOL] data_cleaner produced %s characters", len(result))
             return result
         except json.JSONDecodeError:
             result = self._clean_text_data(data)
-            print(f"[LANGCHAIN TOOL] data_cleaner output: {result[:150]}")
+            logger.info("[LANGCHAIN TOOL] data_cleaner produced %s characters", len(result))
             return result
 
     def _clean_text_data(self, text: str) -> str:
@@ -158,7 +158,7 @@ class DatabaseStorageTool(BaseTool):
                 db.close()
 
         except Exception as e:
-            logger.error(f"Error storing data: {e}")
+            logger.error("Error storing data (%s)", type(e).__name__)
             return f"Error storing data: {str(e)}"
 
     def _store_person_record(self, db, record: Dict, document_id: int):
@@ -253,7 +253,8 @@ class GenealogyAgent:
         self.executor = AgentExecutor.from_agent_and_tools(
             agent=self.agent,
             tools=self.tools,
-            verbose=True,
+            # Verbose mode can print the full uploaded document in the worker logs.
+            verbose=False,
             handle_parsing_errors=True,
             max_iterations=6,
             max_execution_time=300
@@ -369,18 +370,15 @@ Thought: {agent_scratchpad}
                 content = full_text
 
             # Run the agent
-            logger.info(f"Agent processing document {document_id} ({len(content)} chars)...")
-            print(f"\n=== LANGCHAIN AGENT RUN: document {document_id} ===\ninput preview: {content[:300]}")
+            logger.info("Agent processing document %s (%s chars)", document_id, len(content))
             result = await self.executor.ainvoke({
                 "input": f"Process this genealogical data and store it in the database for document {document_id}:\n\n{content}"
             })
-            logger.info(f"Agent finished document {document_id}: {str(result.get('output', ''))[:200]}")
-
-            # Show every tool the agent called and what it observed
-            for i, (action, observation) in enumerate(result.get("intermediate_steps", []), 1):
-                print(f"[LANGCHAIN AGENT] step {i}: tool='{action.tool}' input={str(action.tool_input)[:120]}")
-                print(f"[LANGCHAIN AGENT] step {i}: observation={str(observation)[:200]}")
-            print(f"[LANGCHAIN AGENT] final output: {str(result.get('output', ''))[:300]}")
+            logger.info(
+                "Agent finished document %s after %s tool steps",
+                document_id,
+                len(result.get("intermediate_steps", [])),
+            )
 
             return {
                 "success": True,
@@ -390,7 +388,7 @@ Thought: {agent_scratchpad}
             }
 
         except Exception as e:
-            logger.error(f"Agent processing failed: {e}")
+            logger.error("Agent processing failed (%s)", type(e).__name__)
             return {
                 "success": False,
                 "document_id": document_id,

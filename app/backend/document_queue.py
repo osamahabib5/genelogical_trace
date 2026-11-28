@@ -1,0 +1,182 @@
+"""Procrastinate app and durable document-processing task.
+
+Run schema setup and workers from ``app/backend``; see the README.
+"""
+
+import asyncio
+import logging
+import os
+import time
+from pathlib import Path
+from typing import Optional
+
+import procrastinate
+from sqlalchemy.engine import make_url
+
+from config import settings
+from document_processing import (
+    is_transient_processing_error,
+    cleanup_partial_results,
+    mark_failed,
+    mark_queued_for_retry,
+    process_document_agent,
+    process_document_direct,
+    update_document_status,
+)
+from database import Document, SessionLocal
+from rag_logging import rag_event_context
+
+logger = logging.getLogger(__name__)
+
+
+def _procrastinate_conninfo(database_url: str) -> str:
+    """Convert SQLAlchemy URLs to a libpq DSN without logging credentials."""
+    url = make_url(database_url)
+    if url.drivername.startswith("postgresql+"):
+        url = url.set(drivername="postgresql")
+    return url.render_as_string(hide_password=False)
+
+
+class TransientDocumentProcessingError(RuntimeError):
+    """Marks a processing error as eligible for Procrastinate retries."""
+
+
+app = procrastinate.App(
+    connector=procrastinate.PsycopgConnector(
+        conninfo=_procrastinate_conninfo(settings.database_url),
+        min_size=settings.document_queue_pool_min_size,
+        max_size=settings.document_queue_pool_max_size,
+    )
+)
+
+_configured_total_attempts = max(1, settings.document_job_max_attempts)
+_retry_strategy = (
+    procrastinate.RetryStrategy(
+        # Procrastinate's max_attempts is the retry count; this setting is
+        # expressed as total runs, including the first attempt.
+        max_attempts=_configured_total_attempts - 1,
+        exponential_wait=max(1, settings.document_job_retry_wait_seconds),
+        retry_exceptions={TransientDocumentProcessingError},
+    )
+    if _configured_total_attempts > 1
+    else None
+)
+
+
+def _get_document_file_path(document_id: int) -> Optional[str]:
+    db = SessionLocal()
+    try:
+        document = db.query(Document).filter(Document.id == document_id).first()
+        if document is None:
+            return None
+        return str(Path(settings.upload_directory) / document.file_name)
+    finally:
+        db.close()
+
+
+def _is_last_attempt(context, exc: BaseException) -> bool:
+    try:
+        if context.task.retry_strategy is None:
+            return True
+        return context.task.retry_strategy.get_retry_decision(
+            exception=exc, job=context.job
+        ) is None
+    except Exception:
+        # Conservative: if retry state cannot be inspected, do not leave the
+        # document marked as queued forever.
+        return True
+
+
+def _best_effort_status_update(document_id: int, callback, *args, **kwargs) -> None:
+    try:
+        callback(document_id, *args, **kwargs)
+    except Exception as status_exc:
+        # A status-write failure must not mask the original processing error
+        # or disable Procrastinate's retry decision.
+        logger.error(
+            "[document:%s] status update failed (%s)",
+            document_id,
+            type(status_exc).__name__,
+        )
+
+
+def _best_effort_agent_cleanup(document_id: int) -> None:
+    if not settings.use_agent_processing:
+        return
+    try:
+        cleanup_partial_results(document_id)
+    except Exception as cleanup_exc:
+        logger.error(
+            "[document:%s] partial agent output cleanup failed (%s)",
+            document_id,
+            type(cleanup_exc).__name__,
+        )
+
+
+@app.task(
+    queue="document-processing",
+    retry=_retry_strategy,
+    pass_context=True,
+)
+async def process_document_task(context: procrastinate.JobContext, document_id: int) -> None:
+    """Process one stored upload. The only queued payload is its database ID."""
+    job_id = context.job.id
+    started = time.monotonic()
+    try:
+        path = _get_document_file_path(document_id)
+        if path is None:
+            logger.warning("[job:%s document:%s] missing document row; acknowledging stale job", job_id, document_id)
+            return
+        if not os.path.isfile(path):
+            exc = FileNotFoundError("Stored upload is unavailable to the worker")
+            _best_effort_agent_cleanup(document_id)
+            _best_effort_status_update(document_id, mark_failed, exc, job_id)
+            logger.error("[job:%s document:%s] stored file unavailable", job_id, document_id)
+            return
+        update_document_status(document_id, "processing", stage="starting", progress=1, job_id=job_id)
+        logger.info("[job:%s document:%s] processing started (attempt=%s)", job_id, document_id, context.job.attempts)
+        with rag_event_context("file_upload", file_name=f"document_id:{document_id}") as event:
+            if settings.use_agent_processing:
+                await process_document_agent(document_id, path, event)
+                event["tools_called"].append("GenealogyAgent.process_document")
+                method = "agentic_ai"
+            else:
+                await asyncio.to_thread(process_document_direct, document_id, path, event)
+                event["tools_called"].extend([
+                    "DocumentProcessor.process_document",
+                    "embedding_service.embed_texts",
+                    "DocumentProcessor.extract_person_records",
+                ])
+                event["api_calls_made"].append(f"embedding ({settings.embedding_provider})")
+                method = "direct_pipeline"
+            event["final_response"] = f"Document {document_id} processing completed ({method})"
+        update_document_status(document_id, "completed", stage="completed", progress=100, job_id=job_id)
+        logger.info(
+            "[job:%s document:%s] processing completed in %.2fs",
+            job_id, document_id, time.monotonic() - started,
+        )
+    except Exception as exc:
+        if is_transient_processing_error(exc):
+            retry_error = TransientDocumentProcessingError(type(exc).__name__)
+            if _is_last_attempt(context, retry_error):
+                _best_effort_agent_cleanup(document_id)
+                _best_effort_status_update(document_id, mark_failed, exc, job_id)
+                logger.error("[job:%s document:%s] transient failure; retries exhausted (%s)", job_id, document_id, type(exc).__name__)
+            else:
+                _best_effort_status_update(document_id, mark_queued_for_retry, job_id)
+                logger.warning("[job:%s document:%s] transient failure; retry scheduled (%s)", job_id, document_id, type(exc).__name__)
+            raise retry_error from exc
+        _best_effort_status_update(document_id, mark_failed, exc, job_id)
+        _best_effort_agent_cleanup(document_id)
+        logger.error("[job:%s document:%s] permanent processing failure (%s)", job_id, document_id, type(exc).__name__)
+        raise
+
+
+async def defer_document(document_id: int) -> int:
+    """Queue a document with deduplication and per-document serialization."""
+    lock_key = f"document-processing:{document_id}"
+    return await process_document_task.configure(
+        queue="document-processing",
+        lock=lock_key,
+        queueing_lock=lock_key,
+    ).defer_async(document_id=document_id)

@@ -503,6 +503,15 @@ def research_agent(request: AskRequest, db: Session = Depends(get_db)):
             event["final_response"] = result.get("answer", "")
             event["reasoning_mode"] = result.get("mode")
             event["generation_policy"] = result.get("generation_policy")
+            event["agent_diagnostics"] = {
+                "generation_attempts": result.get("generation_attempts", []),
+                "verification_status": result.get("verification_status"),
+                "verification_note": result.get("verification_note"),
+                "escalation_used": result.get("escalation_used", False),
+                "escalation_reason": result.get("escalation_reason"),
+                "retrieved_source_refs": result.get("retrieved_source_refs", {}),
+                "privacy_note": "Draft and verifier text are capped; retrieved passage text is excluded.",
+            }
             event["completion_token_limit"] = (
                 (result.get("generation_policy") or {}).get("completion_token_limit")
             )

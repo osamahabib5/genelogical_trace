@@ -6,6 +6,16 @@ class Settings(BaseSettings):
     # Set DATABASE_URL in .env to your Supabase connection string
     # (Supabase Dashboard → Project Settings → Database → Connection string)
     database_url: str = "postgresql://postgres:postgres@localhost:5432/postgres"
+    # Keep per-process pools small; API and worker have independent pools.
+    database_pool_size: int = 3
+    database_max_overflow: int = 1
+    document_queue_pool_min_size: int = 1
+    document_queue_pool_max_size: int = 2
+    document_worker_concurrency: int = 1
+    # Total attempts including the initial run (3 means two retries).
+    document_job_max_attempts: int = 3
+    document_job_retry_wait_seconds: int = 5
+    document_stale_queue_minutes: int = 10
 
     # Azure Database (for dual writing)
     azure_postgres_connection_string: str = ""

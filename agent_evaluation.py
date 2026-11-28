@@ -485,6 +485,7 @@ def main() -> None:
                     "verification_note": result.get("verification_note"),
                     "verification_status": result.get("verification_status"),
                     "generation_attempts": result.get("generation_attempts", []),
+                    "retrieved_source_refs": result.get("retrieved_source_refs", {}),
                     "escalation_used": result.get("escalation_used", False),
                     "escalation_reason": result.get("escalation_reason"),
                     "node_elapsed_seconds": _node_elapsed_seconds(result),
@@ -639,6 +640,23 @@ def main() -> None:
         (record.get("generation_policy") or {}).get("profile", "unknown")
         for record in records
     )
+    verifier_status_counts = Counter(
+        attempt.get("verifier_status")
+        for record in records
+        for attempt in record.get("generation_attempts", [])
+        if attempt.get("verifier_status")
+    )
+    verifier_category_counts = Counter(
+        category
+        for record in records
+        for attempt in record.get("generation_attempts", [])
+        for category in attempt.get("unsupported_categories", [])
+    )
+    escalation_reason_counts = Counter(
+        record.get("escalation_reason")
+        for record in records
+        if record.get("escalation_used") and record.get("escalation_reason")
+    )
     summary = {
         "record_type": "agent_summary",
         "run_id": run_id,
@@ -650,6 +668,9 @@ def main() -> None:
         "retrieval_candidate_k": settings.retrieval_candidate_k,
         "repeats_per_question": args.repeats,
         "generation_policy_counts": dict(policy_counts),
+        "escalation_reason_counts": dict(escalation_reason_counts),
+        "verifier_outcome_counts": dict(verifier_status_counts),
+        "verifier_unsupported_category_counts": dict(verifier_category_counts),
         "per_call_completion_limits": {
             "answer_generation_by_question": [
                 {

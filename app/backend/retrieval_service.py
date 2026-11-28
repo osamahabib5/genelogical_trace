@@ -117,6 +117,7 @@ class RetrievalService:
 
             results.append({
                 "chunk_id": chunk_id,
+                "document_id": row[5] if len(row) > 5 else None,
                 "text": row[1],
                 "document_title": row[2],
                 "document_type": row[3],
