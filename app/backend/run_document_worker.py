@@ -1,12 +1,53 @@
 """Entry point for the separate, conservatively sized upload worker."""
 
+import asyncio
+import logging
+import os
+from pathlib import Path
+
+from worker_json_logging import JsonArrayLogHandler
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("document_worker")
+root_logger = logging.getLogger()
+root_logger.setLevel(logging.INFO)
+worker_log_path = Path(__file__).resolve().parents[2] / "run_worker_log.json"
+json_log_handler = JsonArrayLogHandler(worker_log_path)
+root_logger.addHandler(json_log_handler)
+
 from config import settings
 from document_queue import app
 
 
 if __name__ == "__main__":
-    app.run_worker(
-        queues=["document-processing"],
-        concurrency=max(1, settings.document_worker_concurrency),
-        name="document-processing-worker",
+    # Psycopg's async pool is not compatible with Windows' default
+    # ProactorEventLoop. Use the selector loop for this worker process.
+    if os.name == "nt":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+    logger.info(
+        "Starting document worker: queue=document-processing concurrency=%s "
+        "embedding_provider=%s embed_model=%s batch_size=%s max_attempts=%s json_log=%s",
+        max(1, settings.document_worker_concurrency),
+        settings.embedding_provider,
+        settings.ollama_embed_model if settings.embedding_provider == "ollama" else settings.embedding_provider,
+        settings.embed_batch_size,
+        max(1, settings.document_job_max_attempts),
+        worker_log_path,
     )
+    try:
+        app.run_worker(
+            queues=["document-processing"],
+            concurrency=max(1, settings.document_worker_concurrency),
+            name="document-processing-worker",
+        )
+    except Exception:
+        logger.exception("Document worker process crashed")
+        raise
+    finally:
+        logger.info("Document worker process stopped")
+        root_logger.removeHandler(json_log_handler)
+        json_log_handler.close()

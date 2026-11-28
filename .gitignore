@@ -31,6 +31,7 @@ app/backend/uploads/
 .cache/
 .mypy_cache/
 *.log
+run_worker_log.json
 
 # Ollama local model/cache
 .ollama/

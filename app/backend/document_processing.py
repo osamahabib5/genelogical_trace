@@ -134,6 +134,12 @@ def _store_chunks_and_footnotes(db, document_id, chunks, embeddings, chunk_footn
 
 def _set_stage(document_id: int, stage: str, progress: int) -> None:
     update_document_status(document_id, "processing", stage=stage, progress=progress)
+    logger.info(
+        "[document:%s] stage=%s progress=%s%%",
+        document_id,
+        stage,
+        progress,
+    )
 
 
 def process_document_direct(document_id: int, file_path: str, event: Dict[str, Any]) -> Dict[str, Any]:
@@ -142,6 +148,12 @@ def process_document_direct(document_id: int, file_path: str, event: Dict[str, A
     _set_stage(document_id, "extracting text", 10)
     with step_timer(event, "extract text"):
         full_text, chunks = DocumentProcessor.process_document(file_path)
+    logger.info(
+        "[document:%s] text extraction complete: characters=%s chunks=%s",
+        document_id,
+        len(full_text),
+        len(chunks),
+    )
 
     chunk_footnote_map = {}
     if file_path.lower().endswith(".docx"):
@@ -154,6 +166,12 @@ def process_document_direct(document_id: int, file_path: str, event: Dict[str, A
                 )
             if clean_text:
                 full_text = clean_text
+            logger.info(
+                "[document:%s] footnote extraction complete: footnotes=%s chunks=%s",
+                document_id,
+                len(footnotes),
+                len(chunks),
+            )
         except Exception as exc:
             # Footnotes are optional in the existing pipeline.
             logger.warning("[upload:%s] footnote extraction skipped: %s", document_id, type(exc).__name__)
@@ -161,15 +179,26 @@ def process_document_direct(document_id: int, file_path: str, event: Dict[str, A
     _set_stage(document_id, "embedding chunks", 40)
     with step_timer(event, "embed chunks"):
         embeddings = embedding_service.embed_texts(chunks, batch_size=settings.embed_batch_size)
+    logger.info(
+        "[document:%s] chunk embedding complete: vectors=%s",
+        document_id,
+        len(embeddings),
+    )
     _set_stage(document_id, "extracting person records", 65)
     with step_timer(event, "extract person records"):
         records = DocumentProcessor.extract_person_records(full_text)[:50]
+    logger.info("[document:%s] person extraction complete: records=%s", document_id, len(records))
     raw_texts = [json.dumps(record) for record in records]
     _set_stage(document_id, "embedding person records", 75)
     with step_timer(event, "embed ancestry records"):
         record_embeddings = embedding_service.embed_texts(
             raw_texts, batch_size=settings.embed_batch_size
         )
+    logger.info(
+        "[document:%s] ancestry embedding complete: vectors=%s",
+        document_id,
+        len(record_embeddings),
+    )
     if len(records) != len(record_embeddings):
         raise ValueError("Embedding count did not match the number of person records")
 
@@ -244,6 +273,7 @@ async def process_document_agent(document_id: int, file_path: str, event: Dict[s
         result = await genealogy_agent.process_document(file_path, document_id)
     if not result.get("success"):
         raise RuntimeError(result.get("error") or "Agent document processing failed")
+    logger.info("[document:%s] agent processing returned successfully", document_id)
 
     db = SessionLocal()
     try:
