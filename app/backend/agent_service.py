@@ -7,6 +7,7 @@ from typing import Dict, List, Any, Optional
 from pathlib import Path
 import json
 import re
+import asyncio
 
 from langchain.agents import AgentExecutor, create_openai_tools_agent
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
@@ -16,7 +17,7 @@ from langchain_groq import ChatGroq
 from langchain_community.llms import Ollama
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
 
-from database import SessionLocal, Document, DocumentChunk, AncestryData, DocumentFootnote
+from database import AsyncSessionLocal, SessionLocal, Document, DocumentChunk, AncestryData, DocumentFootnote
 from document_processor import DocumentProcessor
 from embedding_service import embedding_service
 from config import settings
@@ -160,6 +161,44 @@ class DatabaseStorageTool(BaseTool):
         except Exception as e:
             logger.error("Error storing data (%s)", type(e).__name__)
             return f"Error storing data: {str(e)}"
+
+    async def _arun(self, cleaned_data: str, document_id: int, run_manager=None) -> str:
+        """Async worker path: await embeddings and PostgreSQL writes."""
+        try:
+            data = (
+                json.loads(cleaned_data)
+                if cleaned_data.strip().startswith(("{", "["))
+                else {"text": cleaned_data}
+            )
+            records = [data] if isinstance(data, dict) else [
+                item for item in data if isinstance(item, dict)
+            ] if isinstance(data, list) else []
+            raw_texts = [json.dumps(record) for record in records]
+            embeddings = await embedding_service.aembed_texts(
+                raw_texts, batch_size=settings.embed_batch_size
+            )
+            async with AsyncSessionLocal() as db:
+                for record, raw_text, vector in zip(records, raw_texts, embeddings):
+                    db.add(AncestryData(
+                        document_id=document_id,
+                        person_name=record.get("name", ""),
+                        birth_date=record.get("birth_date"),
+                        birth_location=record.get("birth_location"),
+                        death_date=record.get("death_date"),
+                        death_location=record.get("death_location"),
+                        occupation=record.get("occupation"),
+                        raw_text=raw_text,
+                        embedding=vector,
+                    ))
+                await db.commit()
+            logger.info(
+                "[LANGCHAIN TOOL] database_storage asynchronously stored %s records for document %s",
+                len(records), document_id,
+            )
+            return f"Successfully stored cleaned data for document {document_id}"
+        except Exception as exc:
+            logger.exception("Async database_storage failed (%s)", type(exc).__name__)
+            return f"Error storing data: {type(exc).__name__}"
 
     def _store_person_record(self, db, record: Dict, document_id: int):
         """Store a person record in the database"""
@@ -355,19 +394,7 @@ Thought: {agent_scratchpad}
     async def process_document(self, file_path: str, document_id: int) -> Dict[str, Any]:
         """Process a document using the agent"""
         try:
-            # Extract text from the document
-            file_ext = Path(file_path).suffix.lower()
-            if file_ext == '.txt':
-                with open(file_path, 'r', encoding='utf-8') as f:
-                    content = f.read()
-            elif file_ext == '.json':
-                with open(file_path, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                    content = json.dumps(data, indent=2)
-            else:
-                # Use existing document processor for other formats
-                full_text, _ = DocumentProcessor.process_document(file_path)
-                content = full_text
+            content = await asyncio.to_thread(self._extract_agent_content, file_path)
 
             # Run the agent
             logger.info("Agent processing document %s (%s chars)", document_id, len(content))
@@ -394,6 +421,19 @@ Thought: {agent_scratchpad}
                 "document_id": document_id,
                 "error": str(e)
             }
+
+    @staticmethod
+    def _extract_agent_content(file_path: str) -> str:
+        """Run file I/O, parsing, and extraction outside the asyncio loop."""
+        file_ext = Path(file_path).suffix.lower()
+        if file_ext == ".txt":
+            with open(file_path, "r", encoding="utf-8") as stream:
+                return stream.read()
+        if file_ext == ".json":
+            with open(file_path, "r", encoding="utf-8") as stream:
+                return json.dumps(json.load(stream), indent=2)
+        full_text, _ = DocumentProcessor.process_document(file_path)
+        return full_text
 
 
 # Global agent instance

@@ -7,6 +7,7 @@ retrieved source text in its output.
 """
 
 import argparse
+import asyncio
 import json
 import logging
 import re
@@ -24,7 +25,8 @@ if str(BACKEND) not in sys.path:
 
 from agent_orchestration import run_research  # noqa: E402
 from config import settings  # noqa: E402
-from database import SessionLocal  # noqa: E402
+from database import AsyncSessionLocal, dispose_async_engines  # noqa: E402
+from embedding_service import embedding_service  # noqa: E402
 from llm_service import llm_service  # noqa: E402
 from rag_evaluation import parse_eval_markdown  # noqa: E402
 from rag_logging import estimate_llm_cost  # noqa: E402
@@ -386,7 +388,7 @@ def _average(records: Sequence[Dict[str, Any]], key: str) -> Optional[float]:
     return round(sum(values) / len(values), 4) if values else None
 
 
-def main() -> None:
+async def main_async() -> None:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -425,9 +427,9 @@ def main() -> None:
         )
 
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    db = SessionLocal()
     records: List[Dict[str, Any]] = []
     started = time.perf_counter()
+    await embedding_service.start()
     try:
         for case in cases:
             case_records = []
@@ -435,10 +437,11 @@ def main() -> None:
                 print(f"[{case['id']} run {repeat}/{args.repeats}] {case['question'][:75]}", flush=True)
                 t0 = time.perf_counter()
                 try:
-                    result = run_research(
-                        case["question"], db, include_eval_data=True,
-                        final_chunk_count=args.final_chunk_count,
-                    )
+                    async with AsyncSessionLocal() as db:
+                        result = await run_research(
+                            case["question"], db, include_eval_data=True,
+                            final_chunk_count=args.final_chunk_count,
+                        )
                 except Exception as exc:
                     result = {
                         "status": "error",
@@ -626,7 +629,8 @@ def main() -> None:
                 _append(Path(args.output), record)
 
     finally:
-        db.close()
+        await embedding_service.close()
+        await dispose_async_engines()
 
     # Human-review metrics use explicit decisions only; automatic approvals
     # and unresolved pauses are not counted as researcher acceptance.
@@ -771,6 +775,10 @@ def main() -> None:
     for name, value in summary["metrics"].items():
         print(f"  {name}: {value if value is not None else 'n/a'}")
     print(f"Results appended to {args.output}")
+
+
+def main() -> None:
+    asyncio.run(main_async())
 
 
 if __name__ == "__main__":

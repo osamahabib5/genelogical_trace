@@ -11,7 +11,8 @@ file can be streamed or parsed line by line (e.g. with `jq` or
 `json.loads(line)`), and complex fields (`steps_taken`, `tools_called`,
 `api_calls_made`) are stored as real JSON arrays instead of encoded strings.
 
-Usage example (mirrors the /api/queries/ask pipeline in this project):
+Historical synchronous usage example (the live FastAPI routes now use async
+database and embedding calls; this example is retained only as a reference):
 -------------------------------------------------------------------------
     from rag_logging import log_rag_event, rag_event_context, step_timer
 

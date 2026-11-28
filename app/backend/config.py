@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from pydantic_settings import BaseSettings
 
 
@@ -67,6 +69,14 @@ class Settings(BaseSettings):
     # and less per-request overhead, but a failed request loses the whole
     # batch. Tune via EMBED_BATCH_SIZE in .env.
     embed_batch_size: int = 128
+    embedding_request_timeout_seconds: float = 120.0
+    embedding_max_concurrency: int = 1
+    async_operations_log_path: str = str(
+        Path(__file__).resolve().parent / "async_operations_log.jsonl"
+    )
+    async_operations_log_timezone: str = "America/New_York"
+    async_operations_log_max_bytes: int = 10 * 1024 * 1024
+    async_operations_log_backup_count: int = 5
 
     # Embeddings dimension
     embedding_dimension: int = 768

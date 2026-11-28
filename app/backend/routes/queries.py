@@ -5,12 +5,14 @@ API routes for genealogical queries and retrieval
 import logging
 import time
 import re
+import asyncio
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy.orm import Session
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 from typing import List, Optional
 from pydantic import BaseModel
 
-from database import SessionLocal, QueryHistory, AzureSessionLocal
+from database import AsyncSessionLocal, AzureAsyncSessionLocal, QueryHistory
 from config import settings
 from embedding_service import embedding_service
 from retrieval_service import RetrievalService
@@ -38,12 +40,21 @@ class ReviewFeedback(BaseModel):
     feedback: Optional[str] = None
 
 
-def get_db():
-    db = SessionLocal()
-    try:
+async def get_db():
+    async with AsyncSessionLocal() as db:
         yield db
-    finally:
-        db.close()
+
+
+async def _save_query_history(db: AsyncSession, query: str, results: dict) -> None:
+    db.add(QueryHistory(query_text=query, results=results))
+    await db.commit()
+    if AzureAsyncSessionLocal:
+        try:
+            async with AzureAsyncSessionLocal() as azure_db:
+                azure_db.add(QueryHistory(query_text=query, results=results))
+                await azure_db.commit()
+        except Exception as exc:
+            logger.warning("Could not save Azure query history (%s)", type(exc).__name__)
 
 
 def extract_keywords(query: str) -> Optional[str]:
@@ -147,12 +158,8 @@ Keep the response to one or two short sentences. Do not claim to have searched d
 @router.post("/search")
 async def search_ancestry(
     request: SearchRequest,
-    db: Session = Depends(get_db)
+    db: AsyncSession = Depends(get_db)
 ):
-    azure_db = None
-    if AzureSessionLocal:
-        azure_db = AzureSessionLocal()
-
     query = request.query
     include_documents = request.include_documents
     include_ancestry_data = request.include_ancestry_data
@@ -160,7 +167,7 @@ async def search_ancestry(
     try:
         with rag_event_context("query", query_text=query) as event:
             with step_timer(event, "embed query"):
-                query_embedding = embedding_service.embed_text(query)
+                query_embedding = await embedding_service.aembed_text(query)
             event["api_calls_made"].append(f"embedding ({settings.embedding_provider})")
 
             with step_timer(event, "keyword extraction"):
@@ -175,23 +182,23 @@ async def search_ancestry(
             with step_timer(event, "vector retrieval"):
                 if include_documents:
                     if settings.hybrid_search:
-                        results["document_chunks"] = RetrievalService.search_hybrid_chunks(
+                        results["document_chunks"] = await RetrievalService.search_hybrid_chunks(
                             db, query_embedding, query, top_k=settings.max_results
                         )
                         event["tools_called"].append("RetrievalService.search_hybrid_chunks")
                     else:
-                        results["document_chunks"] = RetrievalService.search_similar_chunks(
+                        results["document_chunks"] = await RetrievalService.search_similar_chunks(
                             db, query_embedding, keyword=keyword, top_k=settings.max_results
                         )
                         event["tools_called"].append("RetrievalService.search_similar_chunks")
                 if include_ancestry_data:
                     if settings.hybrid_search:
-                        results["ancestry_records"] = RetrievalService.search_hybrid_ancestry(
+                        results["ancestry_records"] = await RetrievalService.search_hybrid_ancestry(
                             db, query_embedding, query
                         )
                         event["tools_called"].append("RetrievalService.search_hybrid_ancestry")
                     else:
-                        results["ancestry_records"] = RetrievalService.search_ancestry_data(db, query_embedding)
+                        results["ancestry_records"] = await RetrievalService.search_ancestry_data(db, query_embedding)
                         event["tools_called"].append("RetrievalService.search_ancestry_data")
             with step_timer(event, "entity extraction"):
                 results["entities"] = DocumentProcessor.extract_genealogical_entities(query)
@@ -201,16 +208,9 @@ async def search_ancestry(
             )
 
         try:
-            db.add(QueryHistory(query_text=query, results=results))
-            db.commit()
-            if azure_db:
-                azure_db.add(QueryHistory(query_text=query, results=results))
-                azure_db.commit()
-                azure_db.close()
+            await _save_query_history(db, query, results)
         except Exception as e:
             logger.warning(f"Could not save query history: {e}")
-            if azure_db:
-                azure_db.close()
 
         return results
 
@@ -222,12 +222,8 @@ async def search_ancestry(
 @router.post("/ask")
 async def ask_chatbot(
     request: AskRequest,
-    db: Session = Depends(get_db)
+    db: AsyncSession = Depends(get_db)
 ):
-    azure_db = None
-    if AzureSessionLocal:
-        azure_db = AzureSessionLocal()
-
     query = request.query
     include_context = request.include_context
     generation_policy = classify_generation_policy(
@@ -246,7 +242,7 @@ async def ask_chatbot(
                     pass
             else:
                 with step_timer(event, "embed query"):
-                    query_embedding = embedding_service.embed_text(query)
+                    query_embedding = await embedding_service.aembed_text(query)
                 event["api_calls_made"].append(f"embedding ({settings.embedding_provider})")
 
                 # Extract keywords from query for smarter retrieval
@@ -257,10 +253,10 @@ async def ask_chatbot(
                 if include_context:
                     with step_timer(event, "vector retrieval"):
                         if settings.hybrid_search:
-                            document_chunks = RetrievalService.search_hybrid_chunks(
+                            document_chunks = await RetrievalService.search_hybrid_chunks(
                                 db, query_embedding, query, top_k=settings.max_results
                             )
-                            ancestry_records = RetrievalService.search_hybrid_ancestry(
+                            ancestry_records = await RetrievalService.search_hybrid_ancestry(
                                 db, query_embedding, query, top_k=5
                             )
                             event["tools_called"].extend([
@@ -268,10 +264,10 @@ async def ask_chatbot(
                                 "RetrievalService.search_hybrid_ancestry",
                             ])
                         else:
-                            document_chunks = RetrievalService.search_similar_chunks(
+                            document_chunks = await RetrievalService.search_similar_chunks(
                                 db, query_embedding, top_k=settings.max_results, keyword=keyword
                             )
-                            ancestry_records = RetrievalService.search_ancestry_data(
+                            ancestry_records = await RetrievalService.search_ancestry_data(
                                 db, query_embedding, top_k=5
                             )
                             event["tools_called"].extend([
@@ -314,7 +310,7 @@ async def ask_chatbot(
                 and context
             ):
                 with step_timer(event, "answer verification") as verify_step:
-                    verification = verify_answer(query, response, context)
+                    verification = await asyncio.to_thread(verify_answer, query, response, context)
                 verify_step["verdict"] = verification.get("verdict")
                 verify_step["reason"] = verification.get("reason")
                 v_usage = verification.get("usage") or {}
@@ -396,22 +392,13 @@ async def ask_chatbot(
                 enriched_sources.append(enriched)
 
         try:
-            db.add(QueryHistory(
-                query_text=query,
-                results={"response": response, "context_count": len(context), "response_time": elapsed}
-            ))
-            db.commit()
-            if azure_db:
-                azure_db.add(QueryHistory(
-                    query_text=query,
-                    results={"response": response, "context_count": len(context), "response_time": elapsed}
-                ))
-                azure_db.commit()
-                azure_db.close()
+            await _save_query_history(
+                db,
+                query,
+                {"response": response, "context_count": len(context), "response_time": elapsed},
+            )
         except Exception as e:
             logger.warning(f"Could not save query history: {e}")
-            if azure_db:
-                azure_db.close()
 
         return {
             "query": query,
@@ -427,7 +414,7 @@ async def ask_chatbot(
 
 
 @router.post("/research")
-def research_agent(request: AskRequest, db: Session = Depends(get_db)):
+async def research_agent(request: AskRequest, db: AsyncSession = Depends(get_db)):
     """
     Multi-step LangGraph research agent (classify -> retrieve -> generate ->
     verify -> approve). Falls back to the direct RAG path if the agent fails,
@@ -495,7 +482,7 @@ def research_agent(request: AskRequest, db: Session = Depends(get_db)):
         with rag_event_context("query", query_text=query) as event:
             from agent_orchestration import run_research  # lazy: langgraph optional
 
-            result = run_research(query, db)
+            result = await run_research(query, db)
 
             event["steps_taken"].extend(result.get("step_log", []))
             event["tools_called"].extend(result.get("tool_log", []))
@@ -558,11 +545,11 @@ def research_agent(request: AskRequest, db: Session = Depends(get_db)):
     except Exception as e:
         print(f"[LANGGRAPH] agent failed ({e}) - falling back to direct RAG", flush=True)
         logger.warning(f"Research agent failed ({e}); falling back to direct RAG")
-        embedding = embedding_service.embed_text(query)
+        embedding = await embedding_service.aembed_text(query)
         chunks = (
-            RetrievalService.search_hybrid_chunks(db, embedding, query, top_k=settings.max_results)
+            await RetrievalService.search_hybrid_chunks(db, embedding, query, top_k=settings.max_results)
             if settings.hybrid_search
-            else RetrievalService.search_similar_chunks(
+            else await RetrievalService.search_similar_chunks(
                 db, embedding, top_k=settings.max_results,
                 candidate_k=settings.retrieval_candidate_k,
             )
@@ -588,11 +575,11 @@ def research_agent(request: AskRequest, db: Session = Depends(get_db)):
 
 
 @router.post("/research/{thread_id}/approve")
-def research_approve(
+async def research_approve(
     thread_id: str,
     decision: str = "approve",
     review: Optional[ReviewFeedback] = None,
-    db: Session = Depends(get_db)
+    db: AsyncSession = Depends(get_db)
 ):
     """Resume a research run paused at the human-approval gate."""
     if decision not in {"approve", "revise"}:
@@ -605,7 +592,7 @@ def research_approve(
         )
     try:
         from agent_orchestration import resume_approval
-        return resume_approval(
+        return await resume_approval(
             thread_id,
             db,
             decision,
@@ -616,18 +603,18 @@ def research_approve(
 
 
 @router.get("/person/{name}")
-async def search_person(name: str, db: Session = Depends(get_db)):
+async def search_person(name: str, db: AsyncSession = Depends(get_db)):
     try:
-        records = RetrievalService.search_by_person_name(db, name)
+        records = await RetrievalService.search_by_person_name(db, name)
         return {"person": name, "records_found": len(records), "records": records}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.get("/family/{person_name}")
-async def search_family_tree(person_name: str, db: Session = Depends(get_db)):
+async def search_family_tree(person_name: str, db: AsyncSession = Depends(get_db)):
     try:
-        connected_records = RetrievalService.search_connected_ancestry(db, person_name)
+        connected_records = await RetrievalService.search_connected_ancestry(db, person_name)
         return {"anchor_person": person_name, "connected_records": len(connected_records), "family_tree": connected_records}
     except HTTPException:
         raise
@@ -636,11 +623,11 @@ async def search_family_tree(person_name: str, db: Session = Depends(get_db)):
 
 
 @router.get("/documents/{doc_type}")
-async def get_documents_by_type(doc_type: str, db: Session = Depends(get_db)):
+async def get_documents_by_type(doc_type: str, db: AsyncSession = Depends(get_db)):
     try:
         if doc_type.lower() not in ['journal', 'application']:
             raise HTTPException(status_code=400, detail="Invalid document type. Use 'journal' or 'application'")
-        documents = RetrievalService.get_documents_by_type(db, doc_type.lower())
+        documents = await RetrievalService.get_documents_by_type(db, doc_type.lower())
         return {"document_type": doc_type, "count": len(documents), "documents": documents}
     except HTTPException:
         raise
@@ -649,11 +636,14 @@ async def get_documents_by_type(doc_type: str, db: Session = Depends(get_db)):
 
 
 @router.get("/history")
-async def get_query_history(skip: int = 0, limit: int = 10, db: Session = Depends(get_db)):
+async def get_query_history(skip: int = 0, limit: int = 10, db: AsyncSession = Depends(get_db)):
     try:
-        query_records = db.query(QueryHistory).order_by(
-            QueryHistory.query_date.desc()
-        ).offset(skip).limit(limit).all()
+        query_records = (await db.execute(
+            select(QueryHistory)
+            .order_by(QueryHistory.query_date.desc())
+            .offset(skip)
+            .limit(limit)
+        )).scalars().all()
         return {
             "total": len(query_records),
             "queries": [

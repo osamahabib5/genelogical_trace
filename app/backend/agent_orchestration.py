@@ -259,6 +259,41 @@ def _call(state: ResearchState, name: str, arguments: Dict[str, Any], fn, summar
     return result
 
 
+async def _call_async(
+    state: ResearchState, name: str, arguments: Dict[str, Any], fn, summarize=None, *, node: str
+):
+    """Run and trace an async service call without storing document text."""
+    t0 = time.perf_counter()
+    node_iteration = 1 + sum(
+        item.get("step") == f"agent:{node}" for item in state.get("step_log", [])
+    )
+    try:
+        result = await fn()
+    except Exception as exc:
+        state.setdefault("call_log", []).append({
+            "name": name,
+            "node": node,
+            "node_iteration": node_iteration,
+            "arguments": arguments,
+            "status": "error",
+            "error_type": type(exc).__name__,
+            "seconds": round(time.perf_counter() - t0, 6),
+        })
+        raise
+    entry = {
+        "name": name,
+        "node": node,
+        "node_iteration": node_iteration,
+        "arguments": arguments,
+        "status": "ok",
+        "seconds": round(time.perf_counter() - t0, 6),
+    }
+    if summarize:
+        entry["result"] = summarize(result)
+    state.setdefault("call_log", []).append(entry)
+    return result
+
+
 def node_classify(state: ResearchState, config: RunnableConfig) -> ResearchState:
     """Classify generation policy and choose an appropriate retrieval approach."""
     t0 = time.perf_counter()
@@ -294,18 +329,18 @@ def node_classify(state: ResearchState, config: RunnableConfig) -> ResearchState
     return state
 
 
-def node_retrieve(state: ResearchState, config: RunnableConfig) -> ResearchState:
+async def node_retrieve(state: ResearchState, config: RunnableConfig) -> ResearchState:
     """Embed the query and search chunks + person records (same as /ask)."""
     t0 = time.perf_counter()
     db = _db(config)
     query_chars = len(state["query"])
     final_chunk_count = int(state.get("final_chunk_count", settings.max_results))
     candidate_chunk_count = settings.retrieval_candidate_k
-    embedding = _call(
+    embedding = await _call_async(
         state,
         "embedding_service.embed_text",
         {"query_chars": query_chars},
-        lambda: embedding_service.embed_text(state["query"]),
+        lambda: embedding_service.aembed_text(state["query"]),
         lambda value: {"dimensions": len(value)},
         node="retrieve",
     )
@@ -314,13 +349,16 @@ def node_retrieve(state: ResearchState, config: RunnableConfig) -> ResearchState
     if approach == "keyword" and keyword:
         chunk_search = RetrievalService.search_similar_chunks
         ancestry_search = RetrievalService.search_by_person_name
-        chunks_call = lambda: chunk_search(
-            db, embedding, keyword=keyword, top_k=final_chunk_count,
-            candidate_k=candidate_chunk_count,
-        )
-        ancestry_call = lambda: ancestry_search(db, keyword) or RetrievalService.search_ancestry_data(
-            db, embedding, top_k=5
-        )
+
+        async def chunks_call():
+            return await chunk_search(
+                db, embedding, keyword=keyword, top_k=final_chunk_count,
+                candidate_k=candidate_chunk_count,
+            )
+
+        async def ancestry_call():
+            records = await ancestry_search(db, keyword)
+            return records or await RetrievalService.search_ancestry_data(db, embedding, top_k=5)
         chunks_name = "RetrievalService.search_similar_chunks"
         ancestry_name = "RetrievalService.search_by_person_name"
         retrieval_arguments = {
@@ -331,10 +369,12 @@ def node_retrieve(state: ResearchState, config: RunnableConfig) -> ResearchState
     elif settings.hybrid_search:
         chunk_search = RetrievalService.search_hybrid_chunks
         ancestry_search = RetrievalService.search_hybrid_ancestry
-        chunks_call = lambda: chunk_search(
-            db, embedding, state["query"], top_k=final_chunk_count
-        )
-        ancestry_call = lambda: ancestry_search(db, embedding, state["query"], top_k=5)
+
+        async def chunks_call():
+            return await chunk_search(db, embedding, state["query"], top_k=final_chunk_count)
+
+        async def ancestry_call():
+            return await ancestry_search(db, embedding, state["query"], top_k=5)
         chunks_name = "RetrievalService.search_hybrid_chunks"
         ancestry_name = "RetrievalService.search_hybrid_ancestry"
         retrieval_arguments = {
@@ -345,10 +385,14 @@ def node_retrieve(state: ResearchState, config: RunnableConfig) -> ResearchState
     else:
         chunk_search = RetrievalService.search_similar_chunks
         ancestry_search = RetrievalService.search_ancestry_data
-        chunks_call = lambda: chunk_search(
-            db, embedding, top_k=final_chunk_count, candidate_k=candidate_chunk_count
-        )
-        ancestry_call = lambda: ancestry_search(db, embedding, top_k=5)
+
+        async def chunks_call():
+            return await chunk_search(
+                db, embedding, top_k=final_chunk_count, candidate_k=candidate_chunk_count
+            )
+
+        async def ancestry_call():
+            return await ancestry_search(db, embedding, top_k=5)
         chunks_name = "RetrievalService.search_similar_chunks"
         ancestry_name = "RetrievalService.search_ancestry_data"
         retrieval_arguments = {
@@ -356,7 +400,7 @@ def node_retrieve(state: ResearchState, config: RunnableConfig) -> ResearchState
             "query_chars": query_chars,
             "approach": "similarity", "hybrid": False,
         }
-    chunks = _call(
+    chunks = await _call_async(
         state,
         chunks_name,
         retrieval_arguments,
@@ -364,7 +408,7 @@ def node_retrieve(state: ResearchState, config: RunnableConfig) -> ResearchState
         lambda rows: {"result_count": len(rows)},
         node="retrieve",
     )
-    ancestry = _call(
+    ancestry = await _call_async(
         state,
         ancestry_name,
         {**retrieval_arguments, "top_k": 5},
@@ -717,7 +761,7 @@ _graph.add_conditional_edges(
 research_graph = _graph.compile(checkpointer=MemorySaver())
 
 
-def run_research(
+async def run_research(
     query: str,
     db,
     *,
@@ -729,7 +773,7 @@ def run_research(
     config: RunnableConfig = {
         "configurable": {"db": db, "thread_id": thread_id},
     }
-    result = research_graph.invoke(
+    result = await research_graph.ainvoke(
         {
             "query": query,
             "final_chunk_count": final_chunk_count or settings.max_results,
@@ -800,7 +844,7 @@ def run_research(
     }
 
 
-def resume_approval(
+async def resume_approval(
     thread_id: str,
     db,
     decision: str,
@@ -810,7 +854,7 @@ def resume_approval(
     config: RunnableConfig = {
         "configurable": {"db": db, "thread_id": thread_id},
     }
-    result = research_graph.invoke(
+    result = await research_graph.ainvoke(
         Command(resume={"decision": decision, "feedback": feedback or ""}),
         config=config,
     )

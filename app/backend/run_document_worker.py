@@ -20,6 +20,22 @@ root_logger.addHandler(json_log_handler)
 
 from config import settings
 from document_queue import app
+from database import dispose_async_engines
+from embedding_service import embedding_service
+
+
+async def _run_worker() -> None:
+    await embedding_service.start()
+    try:
+        async with app.open_async():
+            await app.run_worker_async(
+                queues=["document-processing"],
+                concurrency=max(1, settings.document_worker_concurrency),
+                name="document-processing-worker",
+            )
+    finally:
+        await embedding_service.close()
+        await dispose_async_engines()
 
 
 if __name__ == "__main__":
@@ -39,11 +55,7 @@ if __name__ == "__main__":
         worker_log_path,
     )
     try:
-        app.run_worker(
-            queues=["document-processing"],
-            concurrency=max(1, settings.document_worker_concurrency),
-            name="document-processing-worker",
-        )
+        asyncio.run(_run_worker())
     except Exception:
         logger.exception("Document worker process crashed")
         raise

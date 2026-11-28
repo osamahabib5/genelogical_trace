@@ -4,8 +4,8 @@ Service for retrieving relevant genealogical information using vector similarity
 
 import logging
 from typing import List, Dict, Optional
-from sqlalchemy.orm import Session
-from sqlalchemy import text
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncSession
 from database import DocumentChunk, AncestryData, Document, DocumentFootnote
 from config import settings
 
@@ -15,8 +15,8 @@ logger = logging.getLogger(__name__)
 class RetrievalService:
 
     @staticmethod
-    def search_similar_chunks(
-        db: Session,
+    async def search_similar_chunks(
+        db: AsyncSession,
         embedding: List[float],
         top_k: int = 8,
         keyword: Optional[str] = None,
@@ -48,15 +48,15 @@ class RetrievalService:
                     ORDER BY dc.embedding <=> CAST(:embedding AS vector)
                     LIMIT :top_k
                 """)
-                rows = db.execute(sql, {
+                rows = (await db.execute(sql, {
                     "embedding": embedding_str,
                     "keyword": f"%{keyword}%",
                     "top_k": candidate_k
-                }).fetchall()
+                })).fetchall()
 
                 if rows:
                     logger.info(f"Keyword '{keyword}' matched {len(rows)} chunks")
-                    return RetrievalService._enrich_with_footnotes(db, rows[:top_k])
+                    return await RetrievalService._enrich_with_footnotes(db, rows[:top_k])
                 else:
                     logger.info(f"Keyword '{keyword}' matched no chunks, falling back to vector search")
 
@@ -77,43 +77,45 @@ class RetrievalService:
                 LIMIT :top_k
             """)
 
-            rows = db.execute(sql, {
+            rows = (await db.execute(sql, {
                 "embedding": embedding_str,
                 "top_k": candidate_k
-            }).fetchall()
+            })).fetchall()
 
             logger.info(
                 f"Vector search considered {len(rows)} candidates and returned "
                 f"{min(len(rows), top_k)} final chunks"
             )
-            return RetrievalService._enrich_with_footnotes(db, rows[:top_k])
+            return await RetrievalService._enrich_with_footnotes(db, rows[:top_k])
 
         except Exception as e:
             logger.error(f"Error searching similar chunks: {e}")
             return []
 
     @staticmethod
-    def _enrich_with_footnotes(db: Session, rows) -> List[Dict]:
+    async def _enrich_with_footnotes(db: AsyncSession, rows) -> List[Dict]:
         """
         Take raw query rows and enrich each chunk with its linked footnotes.
         """
         results = []
+        chunk_ids = [row[0] for row in rows]
+        footnotes_by_chunk: Dict[int, List[Dict[str, str]]] = {}
+        if chunk_ids:
+            statement = (
+                select(DocumentFootnote)
+                .where(DocumentFootnote.chunk_id.in_(chunk_ids))
+                .order_by(DocumentFootnote.id)
+            )
+            footnotes = (await db.execute(statement)).scalars().all()
+            for footnote in footnotes:
+                footnotes_by_chunk.setdefault(footnote.chunk_id, []).append({
+                    "number": footnote.footnote_number,
+                    "citation": footnote.footnote_text,
+                })
         for row in rows:
             chunk_id = row[0]
             chunk_number = row[4]
-
-            # Fetch footnotes linked to this chunk
-            footnotes = db.query(DocumentFootnote).filter(
-                DocumentFootnote.chunk_id == chunk_id
-            ).all()
-
-            footnote_list = [
-                {
-                    "number": fn.footnote_number,
-                    "citation": fn.footnote_text
-                }
-                for fn in footnotes
-            ]
+            footnote_list = footnotes_by_chunk.get(chunk_id, [])
 
             results.append({
                 "chunk_id": chunk_id,
@@ -130,7 +132,7 @@ class RetrievalService:
         return results
 
     @staticmethod
-    def _vector_chunk_rows(db: Session, embedding: List[float], top_k: int):
+    async def _vector_chunk_rows(db: AsyncSession, embedding: List[float], top_k: int):
         """Raw vector-similarity rows for document chunks (no footnote join)."""
         embedding_str = "[" + ",".join(str(x) for x in embedding) + "]"
         sql = text("""
@@ -148,10 +150,10 @@ class RetrievalService:
             ORDER BY dc.embedding <=> CAST(:embedding AS vector)
             LIMIT :top_k
         """)
-        return db.execute(sql, {"embedding": embedding_str, "top_k": top_k}).fetchall()
+        return (await db.execute(sql, {"embedding": embedding_str, "top_k": top_k})).fetchall()
 
     @staticmethod
-    def _fts_chunk_rows(db: Session, query: str, top_k: int):
+    async def _fts_chunk_rows(db: AsyncSession, query: str, top_k: int):
         """Raw full-text (BM25-style) rows for document chunks."""
         sql = text("""
             SELECT
@@ -168,10 +170,10 @@ class RetrievalService:
             ORDER BY text_score DESC
             LIMIT :top_k
         """)
-        return db.execute(sql, {"query": query, "top_k": top_k}).fetchall()
+        return (await db.execute(sql, {"query": query, "top_k": top_k})).fetchall()
 
     @staticmethod
-    def _fts_ancestry_rows(db: Session, query: str, top_k: int):
+    async def _fts_ancestry_rows(db: AsyncSession, query: str, top_k: int):
         """Raw full-text rows for ancestry records."""
         sql = text("""
             SELECT
@@ -191,7 +193,7 @@ class RetrievalService:
             ORDER BY text_score DESC
             LIMIT :top_k
         """)
-        return db.execute(sql, {"query": query, "top_k": top_k}).fetchall()
+        return (await db.execute(sql, {"query": query, "top_k": top_k})).fetchall()
 
     @staticmethod
     def _rrf_fuse(*ranked_ids: List[int]) -> Dict[int, float]:
@@ -207,8 +209,8 @@ class RetrievalService:
         return scores
 
     @staticmethod
-    def search_hybrid_chunks(
-        db: Session,
+    async def search_hybrid_chunks(
+        db: AsyncSession,
         embedding: List[float],
         query: str,
         top_k: int = 8,
@@ -219,15 +221,16 @@ class RetrievalService:
         full-text leg is unavailable (e.g. tsvector column not yet migrated).
         """
         candidate_k = settings.retrieval_candidate_k
-        vector_rows = RetrievalService._vector_chunk_rows(db, embedding, candidate_k)
+        vector_rows = await RetrievalService._vector_chunk_rows(db, embedding, candidate_k)
         try:
-            fts_rows = RetrievalService._fts_chunk_rows(db, query, candidate_k)
+            async with db.begin_nested():
+                fts_rows = await RetrievalService._fts_chunk_rows(db, query, candidate_k)
         except Exception as e:
             logger.warning(f"Full-text leg unavailable ({e}); using vector-only retrieval")
-            return RetrievalService._enrich_with_footnotes(db, vector_rows[:top_k])
+            return await RetrievalService._enrich_with_footnotes(db, vector_rows[:top_k])
 
         if not fts_rows:
-            return RetrievalService._enrich_with_footnotes(db, vector_rows[:top_k])
+            return await RetrievalService._enrich_with_footnotes(db, vector_rows[:top_k])
 
         fused = RetrievalService._rrf_fuse(
             [r[0] for r in vector_rows],
@@ -243,19 +246,20 @@ class RetrievalService:
             f"Hybrid search fused candidate pools of {len(vector_rows)} vector + "
             f"{len(fts_rows)} text hits into {len(rows)} final chunks"
         )
-        return RetrievalService._enrich_with_footnotes(db, rows)
+        return await RetrievalService._enrich_with_footnotes(db, rows)
 
     @staticmethod
-    def search_hybrid_ancestry(
-        db: Session,
+    async def search_hybrid_ancestry(
+        db: AsyncSession,
         embedding: List[float],
         query: str,
         top_k: int = 5,
     ) -> List[Dict]:
         """Hybrid ancestry retrieval (vector + full-text, RRF-fused)."""
-        vector_rows = RetrievalService.search_ancestry_data(db, embedding, top_k)
+        vector_rows = await RetrievalService.search_ancestry_data(db, embedding, top_k)
         try:
-            fts_rows = RetrievalService._fts_ancestry_rows(db, query, top_k)
+            async with db.begin_nested():
+                fts_rows = await RetrievalService._fts_ancestry_rows(db, query, top_k)
         except Exception as e:
             logger.warning(f"Full-text ancestry leg unavailable ({e}); using vector-only")
             return vector_rows
@@ -289,7 +293,7 @@ class RetrievalService:
         return [merged[cid] for cid, _ in ordered if cid in merged]
 
     @staticmethod
-    def search_ancestry_data(db: Session, embedding: List[float], top_k: int = 5) -> List[Dict]:
+    async def search_ancestry_data(db: AsyncSession, embedding: List[float], top_k: int = 5) -> List[Dict]:
         try:
             embedding_str = "[" + ",".join(str(x) for x in embedding) + "]"
 
@@ -303,10 +307,10 @@ class RetrievalService:
                 LIMIT :top_k
             """)
 
-            results = db.execute(sql, {
+            results = (await db.execute(sql, {
                 "embedding": embedding_str,
                 "top_k": top_k
-            }).fetchall()
+            })).fetchall()
 
             return [
                 {
@@ -329,29 +333,31 @@ class RetrievalService:
             return []
 
     @staticmethod
-    def search_by_person_name(db: Session, name: str) -> List[Dict]:
+    async def search_by_person_name(db: AsyncSession, name: str) -> List[Dict]:
         try:
-            records = db.query(AncestryData).filter(
-                AncestryData.person_name.ilike(f"%{name}%")
-            ).all()
+            records = (await db.execute(
+                select(AncestryData).where(AncestryData.person_name.ilike(f"%{name}%"))
+            )).scalars().all()
             return [record.to_dict() for record in records]
         except Exception as e:
             logger.error(f"Error searching by person name: {e}")
             return []
 
     @staticmethod
-    def search_connected_ancestry(db: Session, person_name: str) -> List[Dict]:
+    async def search_connected_ancestry(db: AsyncSession, person_name: str) -> List[Dict]:
         try:
-            person_records = db.query(AncestryData).filter(
-                AncestryData.person_name.ilike(f"%{person_name}%")
-            ).all()
+            person_records = (await db.execute(
+                select(AncestryData).where(AncestryData.person_name.ilike(f"%{person_name}%"))
+            )).scalars().all()
 
             connected = list(person_records)
             for record in person_records:
                 if record.related_to:
-                    related_records = db.query(AncestryData).filter(
-                        AncestryData.person_name.ilike(f"%{record.related_to}%")
-                    ).all()
+                    related_records = (await db.execute(
+                        select(AncestryData).where(
+                            AncestryData.person_name.ilike(f"%{record.related_to}%")
+                        )
+                    )).scalars().all()
                     connected.extend(related_records)
 
             seen = set()
@@ -368,11 +374,11 @@ class RetrievalService:
             return []
 
     @staticmethod
-    def get_documents_by_type(db: Session, doc_type: str) -> List[Dict]:
+    async def get_documents_by_type(db: AsyncSession, doc_type: str) -> List[Dict]:
         try:
-            documents = db.query(Document).filter(
-                Document.document_type == doc_type
-            ).all()
+            documents = (await db.execute(
+                select(Document).where(Document.document_type == doc_type)
+            )).scalars().all()
             return [
                 {
                     "id": doc.id,

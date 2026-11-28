@@ -6,9 +6,13 @@ from sqlalchemy import Column, Computed, Index, Integer, String, Text, DateTime,
 from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import relationship, Session, sessionmaker
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy import event
 from datetime import datetime
 from pgvector.sqlalchemy import Vector
 from config import settings
+from async_operations_logging import async_operation, log_event
 
 Base = declarative_base()
 
@@ -158,9 +162,141 @@ engine = create_engine(
 # Create session factory
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
+
+class LoggedAsyncSession(AsyncSession):
+    """AsyncSession that reports lifecycle without query values or SQL text."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._operation_session_id = hex(id(self))
+        log_event(
+            "database.session", "created", "completed",
+            session_id=self._operation_session_id,
+        )
+
+    async def close(self) -> None:
+        async with async_operation(
+            "database.session", "close", session_id=self._operation_session_id
+        ):
+            await super().close()
+
+
+def _instrument_async_engine(async_sqlalchemy_engine, label: str) -> None:
+    """Observe asyncpg connection creation and pool lease lifecycle safely."""
+    sync_engine = async_sqlalchemy_engine.sync_engine
+
+    def connecting(dialect, connection_record, cargs, cparams):
+        log_event(label, "connection_connecting", "started")
+
+    async def configure_pgvector(dbapi_connection):
+        from pgvector.asyncpg import register_vector
+
+        schema = await dbapi_connection.fetchval(
+            """
+            SELECT n.nspname
+            FROM pg_extension e
+            JOIN pg_namespace n ON n.oid = e.extnamespace
+            WHERE e.extname = 'vector'
+            """
+        )
+        if schema:
+            await register_vector(dbapi_connection, schema=schema)
+            return schema
+        raise RuntimeError("PostgreSQL pgvector extension is not installed")
+
+    def connected(dbapi_connection, connection_record):
+        async def connection_setup(asyncpg_connection):
+            try:
+                schema = await configure_pgvector(asyncpg_connection)
+                log_event(
+                    label, "connection_connected", "completed",
+                    connection_id=hex(id(dbapi_connection)),
+                    pgvector_schema=schema,
+                )
+            except Exception as exc:
+                log_event(
+                    label, "pgvector_codec_registration", "failed",
+                    connection_id=hex(id(dbapi_connection)),
+                    error=exc,
+                )
+                raise
+
+        dbapi_connection.run_async(connection_setup)
+
+    def checked_out(dbapi_connection, connection_record, connection_proxy):
+        log_event(
+            label, "connection_checked_out", "completed",
+            connection_id=hex(id(dbapi_connection)),
+        )
+
+    def checked_in(dbapi_connection, connection_record):
+        log_event(
+            label, "connection_released", "completed",
+            connection_id=hex(id(dbapi_connection)) if dbapi_connection else None,
+        )
+
+    def closed(dbapi_connection, connection_record):
+        log_event(
+            label, "connection_closed", "completed",
+            connection_id=hex(id(dbapi_connection)),
+        )
+
+    def failed(exception_context):
+        exc = exception_context.original_exception
+        log_event(
+            label, "connection_or_statement_failed", "failed",
+            error=exc if isinstance(exc, BaseException) else RuntimeError("database operation failed"),
+        )
+
+    event.listen(sync_engine, "do_connect", connecting)
+    event.listen(sync_engine, "connect", connected)
+    event.listen(sync_engine, "checkout", checked_out)
+    event.listen(sync_engine, "checkin", checked_in)
+    event.listen(sync_engine, "close", closed)
+    event.listen(sync_engine, "handle_error", failed)
+
+
+def _async_database_url(database_url: str):
+    """Build an asyncpg URL while translating libpq's sslmode option."""
+    url = make_url(database_url)
+    drivername = url.drivername
+    if drivername.startswith("postgresql+"):
+        drivername = "postgresql+asyncpg"
+    elif drivername in {"postgresql", "postgres"}:
+        drivername = "postgresql+asyncpg"
+    query = dict(url.query)
+    sslmode = query.pop("sslmode", None)
+    connect_args = {}
+    if sslmode:
+        connect_args["ssl"] = str(sslmode)
+    return url.set(drivername=drivername, query=query), connect_args
+
+
+async_database_url, async_connect_args = _async_database_url(settings.database_url)
+async_engine = create_async_engine(
+    async_database_url,
+    pool_pre_ping=True,
+    pool_size=settings.database_pool_size,
+    max_overflow=settings.database_max_overflow,
+    connect_args=async_connect_args,
+    echo=False,
+)
+
+
+_instrument_async_engine(async_engine, "database.primary")
+AsyncSessionLocal = async_sessionmaker(
+    bind=async_engine,
+    class_=LoggedAsyncSession,
+    autocommit=False,
+    autoflush=False,
+    expire_on_commit=False,
+)
+
 # Azure engine for dual writing
 azure_engine = None
 AzureSessionLocal = None
+azure_async_engine = None
+AzureAsyncSessionLocal = None
 if settings.azure_postgres_connection_string:
     azure_engine = create_engine(
         settings.azure_postgres_connection_string,
@@ -170,6 +306,25 @@ if settings.azure_postgres_connection_string:
         echo=False,
     )
     AzureSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=azure_engine)
+    azure_async_url, azure_async_connect_args = _async_database_url(
+        settings.azure_postgres_connection_string
+    )
+    azure_async_engine = create_async_engine(
+        azure_async_url,
+        pool_pre_ping=True,
+        pool_size=settings.database_pool_size,
+        max_overflow=settings.database_max_overflow,
+        connect_args=azure_async_connect_args,
+        echo=False,
+    )
+    _instrument_async_engine(azure_async_engine, "database.azure")
+    AzureAsyncSessionLocal = async_sessionmaker(
+        bind=azure_async_engine,
+        class_=LoggedAsyncSession,
+        autocommit=False,
+        autoflush=False,
+        expire_on_commit=False,
+    )
 
 
 def create_tables():
@@ -177,3 +332,19 @@ def create_tables():
     Base.metadata.create_all(bind=engine)
     if azure_engine:
         Base.metadata.create_all(bind=azure_engine)
+
+
+async def create_tables_async():
+    """Create/verify application tables using async connections."""
+    async with async_engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    if azure_async_engine:
+        async with azure_async_engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+
+
+async def dispose_async_engines() -> None:
+    """Close async SQLAlchemy pools during API/worker shutdown."""
+    await async_engine.dispose()
+    if azure_async_engine:
+        await azure_async_engine.dispose()

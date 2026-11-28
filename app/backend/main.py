@@ -4,6 +4,7 @@ Main FastAPI application for processing documents and answering genealogical que
 """
 
 import os
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
@@ -18,22 +19,41 @@ logging.basicConfig(
 
 from config import settings
 from routes import documents, queries
-from database import Base, engine
+from database import create_tables_async, dispose_async_engines
 from document_queue import app as document_queue_app
+from embedding_service import embedding_service
+from async_operations_logging import (
+    bind_log_context,
+    configure_async_operation_logging,
+    log_event,
+    request_id_from_header,
+    reset_log_context,
+)
+
+# Procrastinate's async Psycopg connector requires a SelectorEventLoop on
+# Windows. Set policy before Uvicorn creates the application's event loop.
+if os.name == "nt":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup
-    print("Starting up - creating database tables...")
-    Base.metadata.create_all(bind=engine)
-    print("Database tables created/verified")
-    # Open the queue connector so API requests can defer jobs. The worker is a
-    # separate process; queue schema migrations are always run explicitly.
-    async with document_queue_app.open_async():
-        yield
-    # Shutdown
-    print("Shutting down...")
+    logger = logging.getLogger(__name__)
+    configure_async_operation_logging()
+    log_event("api.lifecycle", "startup", "started")
+    logger.info("Starting up - creating/verifying database tables asynchronously")
+    await create_tables_async()
+    await embedding_service.start()
+    try:
+        # The queue has its own connector/pool; SQLAlchemy uses the centralized
+        # AsyncEngine pool configured in database.py.
+        async with document_queue_app.open_async():
+            yield
+    finally:
+        await embedding_service.close()
+        await dispose_async_engines()
+        log_event("api.lifecycle", "shutdown", "completed")
+        logger.info("Application async clients and database pools closed")
 
 
 app = FastAPI(
@@ -42,6 +62,42 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan
 )
+
+
+@app.middleware("http")
+async def log_async_request(request, call_next):
+    request_id = request_id_from_header(request.headers.get("x-request-id"))
+    token = bind_log_context(request_id=request_id)
+    started = asyncio.get_running_loop().time()
+    method = request.method
+    path = request.url.path
+    log_event("api.request", "request", "started", http_method=method, path=path)
+    try:
+        response = await call_next(request)
+    except asyncio.CancelledError as exc:
+        log_event(
+            "api.request", "request", "cancelled",
+            duration_seconds=asyncio.get_running_loop().time() - started,
+            error=exc, http_method=method, path=path,
+        )
+        raise
+    except Exception as exc:
+        log_event(
+            "api.request", "request", "failed",
+            duration_seconds=asyncio.get_running_loop().time() - started,
+            error=exc, http_method=method, path=path,
+        )
+        raise
+    else:
+        response.headers["X-Request-ID"] = request_id
+        log_event(
+            "api.request", "request", "completed",
+            duration_seconds=asyncio.get_running_loop().time() - started,
+            http_method=method, path=path, status_code=response.status_code,
+        )
+        return response
+    finally:
+        reset_log_context(token)
 
 # Configure CORS
 origins = [

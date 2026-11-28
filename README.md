@@ -73,10 +73,11 @@ genealogy_traceline/
 │   │   ├── run_document_worker.py # Separate worker process entry point
 │   │   ├── requeue_stale_document_jobs.py # Recovery for commit/enqueue gap
 │   │   ├── config.py           # Configuration (reads .env)
-│   │   ├── database.py         # SQLAlchemy models
+│   │   ├── database.py         # SQLAlchemy models + centralized async/sync session factories
 │   │   ├── document_processor.py # Document processing
 │   │   ├── embedding_service.py  # Embeddings generation
-│   │   ├── retrieval_service.py  # Hybrid (FTS + vector) search
+│   │   ├── retrieval_service.py  # Async hybrid (FTS + vector) search for live APIs
+│   │   ├── retrieval_service_sync.py # Sync compatibility for the offline RAG evaluator
 │   │   ├── llm_service.py      # LLM interactions (DeepSeek / Groq)
 │   │   ├── answer_verifier.py  # Post-generation honesty verifier (guardrail)
 │   │   ├── agent_orchestration.py  # LangGraph research agent (/research)
@@ -609,6 +610,14 @@ The LangGraph research agent has a fixed graph, so generated-plan validity is re
 Use the commented-out `DROP TABLE` statements at the bottom of `database/supabase_setup.sql`, then re-run the script.
 
 ## Performance Optimization
+
+### Async database and embedding I/O
+- FastAPI routes, LangGraph retrieval, document-worker persistence, and stale-job recovery use SQLAlchemy `AsyncSession` backed by `asyncpg`; each request or job owns its own session.
+- Ollama embeddings use a long-lived `httpx.AsyncClient`. OpenAI-compatible embedding providers use their async SDK clients. `EMBEDDING_REQUEST_TIMEOUT_SECONDS` defaults to 120 and `EMBEDDING_MAX_CONCURRENCY` defaults to 1, which bounds load on local Ollama.
+- CPU-heavy document parsing runs in a worker thread so it does not block the event loop. Procrastinate keeps its independent Psycopg pool and queue schema.
+- Pool defaults are `DATABASE_POOL_SIZE=3` and `DATABASE_MAX_OVERFLOW=1` for each SQLAlchemy engine/process. One API process plus one worker, including each process's Procrastinate pool (max 2), uses up to about 12 primary-database connections. Add capacity for more API workers, optional Azure dual-write, scripts, and other clients; the Supabase cap is shared.
+- Synchronous compatibility remains for `rag_evaluation.py`, `extract_entities.py`, and the legacy LangChain tool's `_run` entry point. These use the centralized sync engine/session factory; the live worker agent uses the tool's async `_arun`. LLM completion transport also remains synchronous; this migration targets database and embedding I/O, not LLM transport.
+- No database schema migration is needed solely for async access. Install updated backend dependencies after activating the virtual environment (`pip install -r requirements.txt` from `app/backend`).
 
 ### Vector Indexes
 `database/supabase_setup.sql` creates pgvector IVFFlat indexes for fast similarity search. For large collections you can switch to HNSW (supported on Supabase):

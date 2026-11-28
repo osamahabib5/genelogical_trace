@@ -22,7 +22,7 @@ This document provides a high‑level description of the main components and dat
   - `document_queue.py` registers the Procrastinate app and document job; `document_processing.py` runs extraction, chunking, embeddings, footnote linking, ancestry extraction, and idempotent storage in the worker.
 - **Database models:**
   - Defined in `database.py` (e.g. `Document`, `Chunk`, `AncestryRecord`, `QueryHistory`).
-  - Database connection via SQLAlchemy and a `SessionLocal` factory.
+  - Live database access uses the centralized SQLAlchemy `AsyncEngine` / `AsyncSessionLocal` factory. A centralized sync engine/session remains for offline scripts that need synchronous APIs.
 
 ### 1.2 Database (Supabase)
 - **Supabase** (managed PostgreSQL) with the **pgvector** extension for storing numerical embeddings.
@@ -177,6 +177,15 @@ The application runs as plain local processes — no Docker:
   python run_document_worker.py
   python requeue_stale_document_jobs.py
   ```
+
+### 1.12 Async PostgreSQL and embedding I/O
+- **Application SQL:** `database.py` owns the `asyncpg`-backed SQLAlchemy `AsyncEngine` and `async_sessionmaker`; upload/status/document routes, `/ask`, `/research`, retrieval methods, document persistence, and stale-job recovery await database operations. Each request/job creates and closes its own `AsyncSession`; sessions are not shared between concurrent tasks.
+- **Queue isolation:** Procrastinate remains on its existing Psycopg connector, schema, locks, and retry policy. It has a separate pool. No queue schema or application data migration is introduced for async SQL access.
+- **Pool budget:** SQLAlchemy defaults are pool size 3 plus overflow 1 per engine/process. Procrastinate defaults to max size 2. One API process and one worker therefore have an approximate primary-database ceiling of 12 connections (4 SQLAlchemy + 2 queue per process), excluding optional Azure dual-write and external clients. Recalculate for additional processes and the shared 60-connection database cap.
+- **Embeddings:** a process-lifetime `httpx.AsyncClient` handles Ollama `/api/embed`; configured OpenAI/Azure embedding backends use async SDK clients. Request timeout defaults to 120 seconds and `EMBEDDING_MAX_CONCURRENCY=1` bounds simultaneous embedding requests. Only transient network/timeouts and retryable provider statuses receive a bounded retry. Clients and async SQLAlchemy pools close at API/worker shutdown.
+- **CPU work:** PDF/DOCX extraction, footnote processing, and ancestry parsing run in `asyncio.to_thread` so file/CPU parsing does not monopolize the event loop. LLM completion transport remains synchronous in this migration; the direct `/ask` verifier runs in a thread, and LangGraph runs its synchronous nodes through its async graph executor.
+- **Sync compatibility:** `retrieval_service_sync.py` serves the synchronous `rag_evaluation.py` CLI. `extract_entities.py` intentionally uses the centralized sync SQLAlchemy and embedding APIs. `DatabaseStorageTool._run` remains as a sync compatibility entry point; live async agent execution uses `_arun`, which awaits embeddings and uses its own `AsyncSession`.
+- **Setup:** install updated `app/backend/requirements.txt` in the existing venv to add `asyncpg`; no additional queue service or database DDL is required.
 
 ## 2. Data Flow
 

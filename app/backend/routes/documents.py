@@ -3,14 +3,17 @@ API routes for document management
 """
 
 import os
+import asyncio
 import logging
 from fastapi import APIRouter, UploadFile, File, Depends, HTTPException
-from sqlalchemy.orm import Session
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 from typing import Any, Dict, Optional
 import uuid
 import time
 
-from database import SessionLocal, Document
+from database import AsyncSessionLocal, Document
 from config import settings
 from document_processing import set_document_job_id, update_document_status
 from document_queue import defer_document
@@ -20,12 +23,9 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-def get_db():
-    db = SessionLocal()
-    try:
+async def get_db():
+    async with AsyncSessionLocal() as db:
         yield db
-    finally:
-        db.close()
 
 
 def _content_matches_extension(filename: str, content: bytes) -> bool:
@@ -45,11 +45,16 @@ def _content_matches_extension(filename: str, content: bytes) -> bool:
     return False
 
 
+def _write_upload_file(file_path: str, content: bytes) -> None:
+    with open(file_path, "wb") as output_file:
+        output_file.write(content)
+
+
 @router.post("/upload", status_code=202)
 async def upload_document(
     file: UploadFile = File(...),
     document_type: str = "journal",
-    db: Session = Depends(get_db)
+    db: AsyncSession = Depends(get_db)
 ):
     """
     Validate and queue a document. Extraction and embeddings run in a worker.
@@ -82,8 +87,7 @@ async def upload_document(
         file_path = os.path.join(settings.upload_directory, unique_filename)
         with rag_event_context("file_upload", file_name=original_filename) as event:
             with step_timer(event, "save uploaded file"):
-                with open(file_path, "wb") as output_file:
-                    output_file.write(content)
+                await asyncio.to_thread(_write_upload_file, file_path, content)
 
             processing_method = "agentic_ai" if settings.use_agent_processing else "direct_pipeline"
             document = Document(
@@ -103,16 +107,16 @@ async def upload_document(
             )
             with step_timer(event, "create queued document record"):
                 db.add(document)
-                db.flush()
+                await db.flush()
                 document_id = document.id
-                db.commit()
+                await db.commit()
 
         try:
             job_id = await defer_document(document_id)
         except Exception as exc:
             logger.error("Unable to enqueue document %s (%s)", document_id, type(exc).__name__)
             preserve_saved_file = True
-            update_document_status(
+            await update_document_status(
                 document_id,
                 "failed",
                 stage="queue unavailable",
@@ -127,7 +131,7 @@ async def upload_document(
                 },
             ) from exc
         try:
-            set_document_job_id(document_id, job_id)
+            await set_document_job_id(document_id, job_id)
         except Exception as exc:
             # The durable job already exists. Do not mark it failed or tell the
             # client the enqueue failed; the worker also records its job ID.
@@ -148,7 +152,7 @@ async def upload_document(
             "message": "Document uploaded and queued for processing.",
         }
     except HTTPException:
-        db.rollback()
+        await db.rollback()
         if file_path and not preserve_saved_file and os.path.exists(file_path):
             try:
                 os.remove(file_path)
@@ -156,7 +160,7 @@ async def upload_document(
                 logger.warning("Could not remove rejected upload file")
         raise
     except Exception as exc:
-        db.rollback()
+        await db.rollback()
         logger.error("Error accepting document upload (%s)", type(exc).__name__)
         if file_path and document_id is None and os.path.exists(file_path):
             try:
@@ -167,9 +171,11 @@ async def upload_document(
 
 
 @router.get("/{document_id}/status")
-async def get_document_status(document_id: int, db: Session = Depends(get_db)):
+async def get_document_status(document_id: int, db: AsyncSession = Depends(get_db)):
     """Return safe processing status for frontend polling."""
-    document = db.query(Document).filter(Document.id == document_id).first()
+    document = (
+        await db.execute(select(Document).where(Document.id == document_id))
+    ).scalar_one_or_none()
     if document is None:
         raise HTTPException(status_code=404, detail="Document not found")
     metadata = document.doc_metadata or {}
@@ -192,14 +198,28 @@ async def list_documents(
     doc_type: Optional[str] = None,
     skip: int = 0,
     limit: int = 10,
-    db: Session = Depends(get_db)
+    db: AsyncSession = Depends(get_db)
 ):
     try:
-        query = db.query(Document)
+        filters = []
         if doc_type:
-            query = query.filter(Document.document_type == doc_type.lower())
-        total = query.count()
-        documents = query.order_by(Document.upload_date.desc()).offset(skip).limit(limit).all()
+            filters.append(Document.document_type == doc_type.lower())
+        total = (
+            await db.execute(select(func.count(Document.id)).where(*filters))
+        ).scalar_one()
+        statement = (
+            select(Document)
+            .options(
+                selectinload(Document.chunks),
+                selectinload(Document.footnotes),
+                selectinload(Document.ancestry_data),
+            )
+            .where(*filters)
+            .order_by(Document.upload_date.desc())
+            .offset(skip)
+            .limit(limit)
+        )
+        documents = (await db.execute(statement)).scalars().unique().all()
         return {
             "total": total,
             "documents": [
@@ -222,9 +242,18 @@ async def list_documents(
 
 
 @router.get("/{document_id}")
-async def get_document(document_id: int, db: Session = Depends(get_db)):
+async def get_document(document_id: int, db: AsyncSession = Depends(get_db)):
     try:
-        document = db.query(Document).filter(Document.id == document_id).first()
+        statement = (
+            select(Document)
+            .options(
+                selectinload(Document.chunks),
+                selectinload(Document.footnotes),
+                selectinload(Document.ancestry_data),
+            )
+            .where(Document.id == document_id)
+        )
+        document = (await db.execute(statement)).scalars().unique().first()
         if not document:
             raise HTTPException(status_code=404, detail="Document not found")
 
@@ -253,9 +282,14 @@ async def get_document(document_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/{document_id}/footnotes")
-async def get_document_footnotes(document_id: int, db: Session = Depends(get_db)):
+async def get_document_footnotes(document_id: int, db: AsyncSession = Depends(get_db)):
     try:
-        document = db.query(Document).filter(Document.id == document_id).first()
+        statement = (
+            select(Document)
+            .options(selectinload(Document.footnotes))
+            .where(Document.id == document_id)
+        )
+        document = (await db.execute(statement)).scalars().unique().first()
         if not document:
             raise HTTPException(status_code=404, detail="Document not found")
         return {
@@ -272,9 +306,11 @@ async def get_document_footnotes(document_id: int, db: Session = Depends(get_db)
 
 
 @router.delete("/{document_id}")
-async def delete_document(document_id: int, db: Session = Depends(get_db)):
+async def delete_document(document_id: int, db: AsyncSession = Depends(get_db)):
     try:
-        document = db.query(Document).filter(Document.id == document_id).first()
+        document = (
+            await db.execute(select(Document).where(Document.id == document_id))
+        ).scalar_one_or_none()
         if not document:
             raise HTTPException(status_code=404, detail="Document not found")
 
@@ -285,8 +321,8 @@ async def delete_document(document_id: int, db: Session = Depends(get_db)):
                 if os.path.exists(file_path):
                     os.remove(file_path)
             with step_timer(event, "delete document + chunks"):
-                db.delete(document)
-                db.commit()
+                await db.delete(document)
+                await db.commit()
             event["final_response"] = f"Deleted document {document_id}"
 
         return {"success": True, "message": "Document deleted successfully"}

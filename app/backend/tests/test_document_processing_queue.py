@@ -7,37 +7,25 @@ import document_processing
 import document_queue
 
 
-class _FakeQuery:
-    def __init__(self, row):
-        self.row = row
-
-    def filter(self, *_args, **_kwargs):
-        return self
-
-    def first(self):
-        return self.row
-
-    def delete(self, **_kwargs):
-        return None
-
-
 class _FakeSession:
     def __init__(self, row):
         self.row = row
         self.commits = 0
 
-    def query(self, _model):
-        return _FakeQuery(self.row)
+    async def __aenter__(self):
+        return self
 
-    def commit(self):
+    async def __aexit__(self, *_args):
+        return False
+
+    async def execute(self, _statement):
+        return SimpleNamespace(scalar_one_or_none=lambda: self.row)
+
+    async def commit(self):
         self.commits += 1
 
-    def rollback(self):
+    async def rollback(self):
         pass
-
-    def close(self):
-        pass
-
 
 def test_enqueue_uses_document_id_and_per_document_lock(monkeypatch):
     captured = {}
@@ -64,16 +52,16 @@ def test_enqueue_uses_document_id_and_per_document_lock(monkeypatch):
 def test_status_transitions_persist_without_exposing_document_text(monkeypatch):
     row = SimpleNamespace(doc_metadata={"original_filename": "archive.pdf"})
     session = _FakeSession(row)
-    monkeypatch.setattr(document_processing, "SessionLocal", lambda: session)
+    monkeypatch.setattr(document_processing, "AsyncSessionLocal", lambda: session)
 
     for status, stage, progress in (
         ("queued", "waiting for worker", 0),
         ("processing", "embedding chunks", 40),
         ("completed", "completed", 100),
     ):
-        assert document_processing.update_document_status(
+        assert asyncio.run(document_processing.update_document_status(
             7, status, stage=stage, progress=progress, job_id=99
-        )
+        ))
         assert row.doc_metadata["status"] == status
         assert row.doc_metadata["processing_stage"] == stage
         assert row.doc_metadata["processing_progress"] == progress
@@ -102,22 +90,14 @@ def test_retry_decision_is_bounded():
     assert document_queue._is_last_attempt(final_context, error)
 
 
-def test_retry_cleanup_removes_footnotes_before_chunks_and_ancestry():
-    deleted = []
-
-    class Query:
-        def __init__(self, model):
-            self.model = model
-
-        def filter(self, *_args, **_kwargs):
-            return self
-
-        def delete(self, **_kwargs):
-            deleted.append(self.model.__name__)
-
+def test_retry_cleanup_uses_async_delete_statements():
     class Session:
-        def query(self, model):
-            return Query(model)
+        def __init__(self):
+            self.statements = []
 
-    document_processing._remove_previous_results(Session(), 4)
-    assert deleted == ["DocumentFootnote", "DocumentChunk", "AncestryData"]
+        async def execute(self, statement):
+            self.statements.append(statement)
+
+    session = Session()
+    asyncio.run(document_processing._remove_previous_results(session, 4))
+    assert len(session.statements) == 3

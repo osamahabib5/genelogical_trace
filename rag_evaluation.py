@@ -78,7 +78,7 @@ if sys_path not in sys.path:
 from config import settings  # noqa: E402
 from database import SessionLocal  # noqa: E402
 from embedding_service import embedding_service  # noqa: E402
-from retrieval_service import RetrievalService  # noqa: E402
+from retrieval_service_sync import RetrievalService  # noqa: E402
 from llm_service import llm_service  # noqa: E402
 from rag_logging import (  # noqa: E402
     deepseek_pricing_rate,

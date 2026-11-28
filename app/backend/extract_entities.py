@@ -16,21 +16,15 @@ import logging
 from time import time
 import requests
 import re
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy import create_engine
 
 # This script is run from the backend directory, so local imports work directly.
 
 from config import settings
-from database import Base, Document, DocumentChunk, AncestryData
+from database import Base, Document, DocumentChunk, AncestryData, engine, SessionLocal
 from embedding_service import embedding_service
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(message)s')
 logger = logging.getLogger(__name__)
-
-engine = create_engine(settings.database_url)
-SessionLocal = sessionmaker(bind=engine)
-
 
 EXTRACTION_PROMPT = """You are a genealogy data extractor. Read the following text from a historical document and extract information about any people mentioned.
 
