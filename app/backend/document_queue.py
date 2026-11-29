@@ -6,6 +6,7 @@ Run schema setup and workers from ``app/backend``; see the README.
 import logging
 import os
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -24,7 +25,7 @@ from document_processing import (
     process_document_direct,
     update_document_status,
 )
-from database import Document, AsyncSessionLocal
+from database import Document, DocumentProcessingOutbox, AsyncSessionLocal
 from rag_logging import rag_event_context
 
 logger = logging.getLogger(__name__)
@@ -74,14 +75,39 @@ _retry_strategy = (
 )
 
 
-async def _get_document_file_path(document_id: int) -> Optional[str]:
+async def _claim_document_for_processing(
+    document_id: int,
+    job_id: int,
+) -> Optional[tuple[str, str]]:
+    """Atomically claim a document so deletion cannot race active processing."""
     async with AsyncSessionLocal() as db:
         document = (
-            await db.execute(select(Document).where(Document.id == document_id))
+            await db.execute(
+                select(Document)
+                .where(Document.id == document_id)
+                .with_for_update()
+            )
         ).scalar_one_or_none()
         if document is None:
             return None
-        return str(Path(settings.upload_directory) / document.file_name)
+        metadata = dict(document.doc_metadata or {})
+        status = metadata.get("status", "queued")
+        path = str(Path(settings.upload_directory) / document.file_name)
+        if status == "completed":
+            return path, status
+        if status == "processing" and metadata.get("job_id") != job_id:
+            return path, "already_processing"
+        metadata.update({
+            "status": "processing",
+            "processing_stage": "starting",
+            "processing_progress": 1,
+            "status_updated_at": time.time(),
+            "job_id": job_id,
+        })
+        metadata.pop("error_message", None)
+        document.doc_metadata = metadata
+        await db.commit()
+        return path, "processing"
 
 
 def _is_last_attempt(context, exc: BaseException) -> bool:
@@ -130,9 +156,24 @@ async def _process_document_task(context: procrastinate.JobContext, document_id:
     event = {"steps_taken": []}
     try:
         logger.info("[job:%s document:%s] looking up stored document", job_id, document_id)
-        path = await _get_document_file_path(document_id)
-        if path is None:
+        document_info = await _claim_document_for_processing(document_id, job_id)
+        if document_info is None:
             logger.warning("[job:%s document:%s] missing document row; acknowledging stale job", job_id, document_id)
+            return
+        path, current_status = document_info
+        if current_status == "completed":
+            logger.info(
+                "[job:%s document:%s] already completed; acknowledging duplicate delivery",
+                job_id,
+                document_id,
+            )
+            return
+        if current_status == "already_processing":
+            logger.info(
+                "[job:%s document:%s] another job already owns processing; acknowledging duplicate delivery",
+                job_id,
+                document_id,
+            )
             return
         if not os.path.isfile(path):
             exc = FileNotFoundError("Stored upload is unavailable to the worker")
@@ -141,8 +182,7 @@ async def _process_document_task(context: procrastinate.JobContext, document_id:
             logger.error("[job:%s document:%s] stored file unavailable", job_id, document_id)
             return
         logger.info("[job:%s document:%s] stored file found", job_id, document_id)
-        await update_document_status(document_id, "processing", stage="starting", progress=1, job_id=job_id)
-        logger.info("[job:%s document:%s] status updated to processing", job_id, document_id)
+        logger.info("[job:%s document:%s] status claimed for processing", job_id, document_id)
         logger.info(
             "[job:%s document:%s] job claimed; attempt=%s worker_id=%s file_size_bytes=%s",
             job_id,
@@ -258,3 +298,71 @@ async def defer_document(document_id: int) -> int:
         lock=lock_key,
         queueing_lock=lock_key,
     ).defer_async(document_id=document_id)
+
+
+async def dispatch_pending_document_jobs(
+    *,
+    document_id: Optional[int] = None,
+    limit: int = 20,
+) -> int:
+    """Dispatch durable outbox records; repeated dispatch is safe per document."""
+    dispatched = 0
+    for _ in range(max(1, limit)):
+        async with AsyncSessionLocal() as db:
+            statement = (
+                select(DocumentProcessingOutbox)
+                .where(DocumentProcessingOutbox.state == "pending")
+                .order_by(DocumentProcessingOutbox.id.asc())
+                .limit(1)
+                .with_for_update(skip_locked=True)
+            )
+            if document_id is not None:
+                statement = statement.where(
+                    DocumentProcessingOutbox.document_id == document_id
+                )
+            outbox = (await db.execute(statement)).scalar_one_or_none()
+            if outbox is None:
+                break
+
+            outbox.attempts += 1
+            document = (
+                await db.execute(
+                    select(Document)
+                    .where(Document.id == outbox.document_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if document is None:
+                await db.delete(outbox)
+                await db.commit()
+                continue
+
+            metadata = dict(document.doc_metadata or {})
+            if metadata.get("status") == "completed":
+                outbox.state = "dispatched"
+                outbox.dispatched_at = datetime.now(timezone.utc)
+                await db.commit()
+                continue
+
+            try:
+                job_id = await defer_document(document.id)
+            except Exception as exc:
+                outbox.last_error = type(exc).__name__[:300]
+                await db.commit()
+                logger.warning(
+                    "[document:%s] outbox dispatch attempt %s failed (%s)",
+                    document.id,
+                    outbox.attempts,
+                    type(exc).__name__,
+                )
+                break
+
+            outbox.state = "dispatched"
+            outbox.job_id = job_id
+            outbox.last_error = None
+            outbox.dispatched_at = datetime.now(timezone.utc)
+            metadata["job_id"] = job_id
+            document.doc_metadata = metadata
+            await db.commit()
+            dispatched += 1
+    return dispatched

@@ -803,6 +803,7 @@ async def run_research(
             "query": query,
             "status": "pending_approval",
             "thread_id": thread_id,
+            "approval_round": 0,
             "answer": result.get("answer", ""),
             "mode": result.get("mode"),
             "generation_policy": result.get("generation_policy"),
@@ -849,6 +850,7 @@ async def resume_approval(
     db,
     decision: str,
     feedback: Optional[str] = None,
+    approval_round: int = 0,
 ) -> Dict[str, Any]:
     """Resume a run paused at the approval gate. decision: 'approve' | 'revise'."""
     config: RunnableConfig = {
@@ -864,6 +866,7 @@ async def resume_approval(
         return {
             "thread_id": thread_id,
             "status": "pending_approval",
+            "approval_round": approval_round + 1,
             "answer": result.get("answer", ""),
             "verified": result.get("verified"),
             "verification_note": result.get("verification_note"),
@@ -877,6 +880,7 @@ async def resume_approval(
     return {
         "thread_id": thread_id,
         "status": "complete",
+        "approval_round": approval_round,
         "answer": result.get("answer", ""),
         "approved": result.get("approved"),
         "sources": (result.get("context") or [])[:3],

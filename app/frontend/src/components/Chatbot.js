@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import axios from 'axios';
 import './Chatbot.css';
 
@@ -16,6 +16,8 @@ function Chatbot({ apiUrl }) {
   const [error, setError] = useState('');
   const [revisionDrafts, setRevisionDrafts] = useState({});
   const [reviewingMessageId, setReviewingMessageId] = useState(null);
+  const researchRequestKeysRef = useRef(new Map());
+  const approvalCommandKeysRef = useRef(new Map());
 
   const handleSendMessage = async (e) => {
     e.preventDefault();
@@ -32,13 +34,23 @@ function Chatbot({ apiUrl }) {
     setInput('');
     setLoading(true);
     setError('');
+    const requestText = input;
+    let requestKey = researchRequestKeysRef.current.get(requestText);
+    if (!requestKey) {
+      requestKey = window.crypto.randomUUID();
+      researchRequestKeysRef.current.set(requestText, requestKey);
+    }
 
     try {
       const response = await axios.post(
         `${apiUrl}/queries/research`,
         { query: input, include_context: true },
-        { timeout: 300000 }
+        {
+          timeout: 300000,
+          headers: { 'Idempotency-Key': requestKey }
+        }
       );
+      researchRequestKeysRef.current.delete(requestText);
 
       const responseText = (response.data.response || response.data.answer || '').trim();
       const isPendingReview = response.data.status === 'pending_approval';
@@ -55,6 +67,7 @@ function Chatbot({ apiUrl }) {
           ? {
               pending: true,
               threadId: response.data.thread_id,
+              approvalRound: response.data.approval_round || 0,
               verified: response.data.verified,
               note: response.data.verification_note
             }
@@ -84,12 +97,24 @@ function Chatbot({ apiUrl }) {
     setReviewingMessageId(message.id);
     setLoading(true);
     setError('');
+    const approvalRound = message.review.approvalRound || 0;
+    const commandKey = `${message.review.threadId}:${approvalRound}`;
+    let idempotencyKey = approvalCommandKeysRef.current.get(commandKey);
+    if (!idempotencyKey) {
+      idempotencyKey = window.crypto.randomUUID();
+      approvalCommandKeysRef.current.set(commandKey, idempotencyKey);
+    }
     try {
       const response = await axios.post(
         `${apiUrl}/queries/research/${encodeURIComponent(message.review.threadId)}/approve`,
         { feedback: decision === 'revise' ? feedback : '' },
-        { params: { decision }, timeout: 300000 }
+        {
+          params: { decision, approval_round: approvalRound },
+          timeout: 300000,
+          headers: { 'Idempotency-Key': idempotencyKey }
+        }
       );
+      approvalCommandKeysRef.current.delete(commandKey);
       const data = response.data;
       const stillNeedsReview = data.status === 'pending_approval';
       setMessages((previous) => previous.map((item) => item.id === message.id
@@ -100,6 +125,7 @@ function Chatbot({ apiUrl }) {
             review: {
               pending: stillNeedsReview,
               threadId: data.thread_id || message.review.threadId,
+              approvalRound: data.approval_round ?? approvalRound,
               verified: data.verified,
               note: data.verification_note,
               outcome: stillNeedsReview ? null : (data.approved ? 'approved' : 'completed')

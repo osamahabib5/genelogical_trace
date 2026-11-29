@@ -19,7 +19,7 @@ json_log_handler = JsonArrayLogHandler(worker_log_path)
 root_logger.addHandler(json_log_handler)
 
 from config import settings
-from document_queue import app
+from document_queue import app, dispatch_pending_document_jobs
 from database import dispose_async_engines
 from embedding_service import embedding_service
 
@@ -28,11 +28,26 @@ async def _run_worker() -> None:
     await embedding_service.start()
     try:
         async with app.open_async():
-            await app.run_worker_async(
-                queues=["document-processing"],
-                concurrency=max(1, settings.document_worker_concurrency),
-                name="document-processing-worker",
+            async def dispatch_outbox() -> None:
+                while True:
+                    try:
+                        await dispatch_pending_document_jobs()
+                    except Exception:
+                        logger.exception("Document processing outbox poll failed")
+                    await asyncio.sleep(5)
+
+            dispatcher = asyncio.create_task(
+                dispatch_outbox(), name="document-outbox-dispatcher"
             )
+            try:
+                await app.run_worker_async(
+                    queues=["document-processing"],
+                    concurrency=max(1, settings.document_worker_concurrency),
+                    name="document-processing-worker",
+                )
+            finally:
+                dispatcher.cancel()
+                await asyncio.gather(dispatcher, return_exceptions=True)
     finally:
         await embedding_service.close()
         await dispose_async_engines()

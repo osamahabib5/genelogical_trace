@@ -308,19 +308,29 @@ function FamilyTree({ apiUrl }) {
   const [loadingAI, setLoadingAI] = useState(false);
   const [error, setError] = useState('');
   const [activeView, setActiveView] = useState('chart');
+  const searchRequestKeysRef = useRef(new Map());
+  const researchRequestKeysRef = useRef(new Map());
+  const approvalCommandKeysRef = useRef(new Map());
 
   const handleSearch = async (e) => {
     e.preventDefault();
     if (!personName.trim()) { setError('Please enter a name'); return; }
     setLoading(true); setError(''); setFamilyData(null); setDocChunks([]); setAiSummary('');
+    const searchQuery = `${personName} family ancestors descendants lineage generation`;
+    let searchKey = searchRequestKeysRef.current.get(searchQuery);
+    if (!searchKey) {
+      searchKey = window.crypto.randomUUID();
+      searchRequestKeysRef.current.set(searchQuery, searchKey);
+    }
     try {
       const [familyRes, searchRes] = await Promise.all([
         axios.get(`${apiUrl}/queries/family/${encodeURIComponent(personName)}`),
         axios.post(`${apiUrl}/queries/search`, {
-          query: `${personName} family ancestors descendants lineage generation`,
+          query: searchQuery,
           include_documents: true, include_ancestry_data: false
-        })
+        }, { headers: { 'Idempotency-Key': searchKey } })
       ]);
+      searchRequestKeysRef.current.delete(searchQuery);
       setFamilyData(familyRes.data);
       setDocChunks(searchRes.data.document_chunks || []);
     } catch (err) {
@@ -332,17 +342,28 @@ function FamilyTree({ apiUrl }) {
 
   const handleAskAI = async () => {
     setLoadingAI(true); setAiSummary(''); setAiReview(null); setAiSources([]); setError('');
+    const query = `What is the complete family lineage of ${personName}? List each generation from the earliest ancestor down to descendants. Include names, dates, and relationships.`;
+    let requestKey = researchRequestKeysRef.current.get(query);
+    if (!requestKey) {
+      requestKey = window.crypto.randomUUID();
+      researchRequestKeysRef.current.set(query, requestKey);
+    }
     try {
       const res = await axios.post(`${apiUrl}/queries/research`, {
-        query: `What is the complete family lineage of ${personName}? List each generation from the earliest ancestor down to descendants. Include names, dates, and relationships.`,
+        query,
         include_context: true
-      }, { timeout: 300000 });
+      }, {
+        timeout: 300000,
+        headers: { 'Idempotency-Key': requestKey }
+      });
+      researchRequestKeysRef.current.delete(query);
       setAiSummary(res.data.response || res.data.answer || '');
       setAiSources(res.data.sources || []);
       if (res.data.status === 'pending_approval') {
         setAiReview({
           pending: true,
           threadId: res.data.thread_id,
+          approvalRound: res.data.approval_round || 0,
           verified: res.data.verified,
           note: res.data.verification_note
         });
@@ -364,12 +385,24 @@ function FamilyTree({ apiUrl }) {
     }
     setLoadingAI(true);
     setError('');
+    const approvalRound = aiReview.approvalRound || 0;
+    const commandKey = `${aiReview.threadId}:${approvalRound}`;
+    let idempotencyKey = approvalCommandKeysRef.current.get(commandKey);
+    if (!idempotencyKey) {
+      idempotencyKey = window.crypto.randomUUID();
+      approvalCommandKeysRef.current.set(commandKey, idempotencyKey);
+    }
     try {
       const res = await axios.post(
         `${apiUrl}/queries/research/${encodeURIComponent(aiReview.threadId)}/approve`,
         { feedback: decision === 'revise' ? feedback : '' },
-        { params: { decision }, timeout: 300000 }
+        {
+          params: { decision, approval_round: approvalRound },
+          timeout: 300000,
+          headers: { 'Idempotency-Key': idempotencyKey }
+        }
       );
+      approvalCommandKeysRef.current.delete(commandKey);
       const data = res.data;
       setAiSummary(data.answer || data.response || aiSummary);
       setAiSources(data.sources || aiSources);
@@ -377,6 +410,7 @@ function FamilyTree({ apiUrl }) {
         setAiReview({
           pending: true,
           threadId: data.thread_id || aiReview.threadId,
+          approvalRound: data.approval_round ?? approvalRound,
           verified: data.verified,
           note: data.verification_note
         });

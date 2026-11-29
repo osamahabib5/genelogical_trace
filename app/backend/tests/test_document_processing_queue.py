@@ -49,6 +49,42 @@ def test_enqueue_uses_document_id_and_per_document_lock(monkeypatch):
     assert captured["configure"]["queueing_lock"] == "document-processing:45"
 
 
+def test_worker_claim_marks_processing_before_reading_upload(monkeypatch):
+    row = SimpleNamespace(
+        file_name="stored.pdf",
+        doc_metadata={"status": "queued", "processing_progress": 0},
+    )
+    session = _FakeSession(row)
+    monkeypatch.setattr(document_queue, "AsyncSessionLocal", lambda: session)
+
+    path, status = asyncio.run(
+        document_queue._claim_document_for_processing(45, 321)
+    )
+
+    assert path.endswith("stored.pdf")
+    assert status == "processing"
+    assert row.doc_metadata["status"] == "processing"
+    assert row.doc_metadata["job_id"] == 321
+    assert session.commits == 1
+
+
+def test_worker_claim_skips_document_owned_by_another_job(monkeypatch):
+    row = SimpleNamespace(
+        file_name="stored.pdf",
+        doc_metadata={"status": "processing", "job_id": 321},
+    )
+    session = _FakeSession(row)
+    monkeypatch.setattr(document_queue, "AsyncSessionLocal", lambda: session)
+
+    _path, status = asyncio.run(
+        document_queue._claim_document_for_processing(45, 654)
+    )
+
+    assert status == "already_processing"
+    assert row.doc_metadata["job_id"] == 321
+    assert session.commits == 0
+
+
 def test_status_transitions_persist_without_exposing_document_text(monkeypatch):
     row = SimpleNamespace(doc_metadata={"original_filename": "archive.pdf"})
     session = _FakeSession(row)

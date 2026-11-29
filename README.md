@@ -206,6 +206,31 @@ REACT_APP_API_URL=http://localhost:8000
 
 The script creates the `vector` extension, all application tables, indexes, and a helper view. If your database was set up before hybrid retrieval was added, run the idempotent block at the bottom of the script (section 6) to add the `search_vector` full-text columns and GIN indexes to existing tables.
 
+#### Upload deduplication and idempotency migration
+
+Before deploying the fingerprint/idempotency code to an existing database, run
+`database/migrations/20261128_document_idempotency.sql` in the Supabase SQL
+Editor. Then, from `app/backend`, inspect the existing files and collisions:
+
+```powershell
+python backfill_document_fingerprints.py --dry-run
+```
+
+Review the report, especially `preexisting_collisions` and
+`documents_not_fingerprinted`. The backfill does not merge or delete documents;
+it maps each unique fingerprint to the earliest document ID and reports
+duplicates or missing/unreadable source files. Resolve any reported collisions
+according to the application's retention policy before relying on duplicate
+checks. Once reviewed, persist available fingerprints with:
+
+```powershell
+python backfill_document_fingerprints.py --apply
+```
+
+Both modes are safe to rerun. Missing files and extraction errors are reported
+without inventing fingerprints. Keep source uploads accessible at
+`UPLOAD_DIRECTORY` while running the backfill.
+
 ### 4. Start the Backend
 
 ```bash
@@ -231,7 +256,35 @@ python run_document_worker.py
 
 The upload API validates and saves the file, commits a document row with `queued` status, and enqueues only its document ID. The worker opens its own SQLAlchemy session and performs extraction, chunking, embedding, footnote linking, ancestry extraction, and database writes. The browser polls `GET /api/documents/{document_id}/status` every two seconds and stops on completion or failure. Jobs use Procrastinate's durable queue, with at most three total attempts for transient errors and a per-document lock. Permanent failures show a short safe message; status responses do not return stack traces, credentials, or document contents.
 
-If the API crashes after committing a document row but before enqueueing its job, run this recovery command from `app/backend` (or schedule it as an operator task):
+Uploads are preflight-extracted before acceptance, so the API can compare both
+the original-byte SHA-256 and a SHA-256 of extracted text after Unicode NFC,
+whitespace-run collapse, and trimming. Case, punctuation, and other text are
+preserved; this is exact normalized-text matching, not fuzzy or semantic
+matching. Preflight extraction adds upload latency, but prevents duplicate
+documents from being queued for embeddings. A duplicate upload with a new
+idempotency key returns `409` and the existing document ID/status; a retry with
+the same `Idempotency-Key` and payload replays its original response. Reusing a
+key for a different request returns `409`.
+
+The document row, both fingerprints, upload response, and processing-outbox row
+are committed together. The worker polls the outbox and dispatches durable
+Procrastinate jobs; delivery is at least once, not exactly once. Processing
+retries replace prior indexed rows transactionally, and the per-document lock
+and completed-status guard make duplicate delivery safe. `/search`, `/ask`,
+and `/research` also accept `Idempotency-Key`; approval/revision requests
+require one and use a per-thread approval round to reject competing decisions.
+Idempotency responses are replayable for 24 hours; expired approval rounds are
+rejected rather than resumed.
+Repeated deletion returns `404` once the document is gone; deletion is refused
+with `409` while processing is active.
+
+The current LangGraph checkpointer remains in-memory, so a pending approval
+cannot be resumed after the API process restarts. Use a persistent checkpointer
+before relying on cross-restart approval recovery.
+
+The outbox closes the document-commit/enqueue crash gap. For documents uploaded
+before the outbox migration, or for operator recovery of older queued rows, run
+this recovery command from `app/backend` (or schedule it as an operator task):
 
 ```bash
 python requeue_stale_document_jobs.py

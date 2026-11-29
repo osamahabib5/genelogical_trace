@@ -6,13 +6,19 @@ import logging
 import time
 import re
 import asyncio
-from fastapi import APIRouter, Depends, HTTPException
+from datetime import datetime, timezone
+from fastapi import APIRouter, Depends, Header, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import List, Optional
 from pydantic import BaseModel
 
-from database import AsyncSessionLocal, AzureAsyncSessionLocal, QueryHistory
+from database import (
+    AsyncSessionLocal,
+    AzureAsyncSessionLocal,
+    QueryHistory,
+    ResearchApprovalState,
+)
 from config import settings
 from embedding_service import embedding_service
 from retrieval_service import RetrievalService
@@ -20,6 +26,12 @@ from llm_service import llm_service, classify_generation_policy
 from rag_logging import rag_event_context, step_timer, estimate_llm_cost, deepseek_pricing_rate
 from document_processor import DocumentProcessor
 from answer_verifier import verify_answer
+from idempotency import (
+    IdempotencyClaim,
+    claim_idempotency,
+    complete_idempotency,
+    fail_idempotency,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -45,8 +57,21 @@ async def get_db():
         yield db
 
 
-async def _save_query_history(db: AsyncSession, query: str, results: dict) -> None:
+async def _save_query_history(
+    db: AsyncSession,
+    query: str,
+    results: dict,
+    *,
+    idempotency_claim: Optional[IdempotencyClaim] = None,
+    response: Optional[dict] = None,
+) -> None:
     db.add(QueryHistory(query_text=query, results=results))
+    await complete_idempotency(
+        db,
+        idempotency_claim,
+        response if response is not None else results,
+        commit=False,
+    )
     await db.commit()
     if AzureAsyncSessionLocal:
         try:
@@ -158,13 +183,24 @@ Keep the response to one or two short sentences. Do not claim to have searched d
 @router.post("/search")
 async def search_ancestry(
     request: SearchRequest,
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ):
     query = request.query
     include_documents = request.include_documents
     include_ancestry_data = request.include_ancestry_data
+    idempotency_claim = None
 
     try:
+        idempotency_claim = await claim_idempotency(
+            db,
+            scope="query-search",
+            key=idempotency_key,
+            payload=request.model_dump(),
+        )
+        if idempotency_claim and idempotency_claim.is_replay:
+            return idempotency_claim.cached_response
+
         with rag_event_context("query", query_text=query) as event:
             with step_timer(event, "embed query"):
                 query_embedding = await embedding_service.aembed_text(query)
@@ -208,13 +244,25 @@ async def search_ancestry(
             )
 
         try:
-            await _save_query_history(db, query, results)
+            await _save_query_history(
+                db,
+                query,
+                results,
+                idempotency_claim=idempotency_claim,
+                response=results,
+            )
         except Exception as e:
+            if idempotency_claim:
+                raise
             logger.warning(f"Could not save query history: {e}")
 
         return results
 
+    except HTTPException:
+        await fail_idempotency(db, idempotency_claim)
+        raise
     except Exception as e:
+        await fail_idempotency(db, idempotency_claim)
         logger.error(f"Error searching ancestry: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -222,15 +270,26 @@ async def search_ancestry(
 @router.post("/ask")
 async def ask_chatbot(
     request: AskRequest,
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ):
     query = request.query
     include_context = request.include_context
+    idempotency_claim = None
     generation_policy = classify_generation_policy(
         query, short_reply=is_small_talk(query)
     )
 
     try:
+        idempotency_claim = await claim_idempotency(
+            db,
+            scope="query-ask",
+            key=idempotency_key,
+            payload=request.model_dump(),
+        )
+        if idempotency_claim and idempotency_claim.is_replay:
+            return idempotency_claim.cached_response
+
         start_time = time.time()
         context = []
 
@@ -391,30 +450,43 @@ async def ask_chatbot(
                     enriched['page_number'] = (enriched['chunk_number'] // 3) + 1
                 enriched_sources.append(enriched)
 
-        try:
-            await _save_query_history(
-                db,
-                query,
-                {"response": response, "context_count": len(context), "response_time": elapsed},
-            )
-        except Exception as e:
-            logger.warning(f"Could not save query history: {e}")
-
-        return {
+        response_body = {
             "query": query,
             "response": response,
             "context_sources": len(context),
             "response_time_seconds": elapsed,
             "sources": enriched_sources
         }
+        try:
+            await _save_query_history(
+                db,
+                query,
+                {"response": response, "context_count": len(context), "response_time": elapsed},
+                idempotency_claim=idempotency_claim,
+                response=response_body,
+            )
+        except Exception as e:
+            if idempotency_claim:
+                raise
+            logger.warning(f"Could not save query history: {e}")
 
+        return response_body
+
+    except HTTPException:
+        await fail_idempotency(db, idempotency_claim)
+        raise
     except Exception as e:
+        await fail_idempotency(db, idempotency_claim)
         logger.error(f"Error in chatbot query: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.post("/research")
-async def research_agent(request: AskRequest, db: AsyncSession = Depends(get_db)):
+async def research_agent(
+    request: AskRequest,
+    db: AsyncSession = Depends(get_db),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+):
     """
     Multi-step LangGraph research agent (classify -> retrieve -> generate ->
     verify -> approve). Falls back to the direct RAG path if the agent fails,
@@ -422,6 +494,14 @@ async def research_agent(request: AskRequest, db: AsyncSession = Depends(get_db)
     """
     query = request.query
     start_time = time.time()
+    idempotency_claim = await claim_idempotency(
+        db,
+        scope="query-research",
+        key=idempotency_key,
+        payload=request.model_dump(),
+    )
+    if idempotency_claim and idempotency_claim.is_replay:
+        return idempotency_claim.cached_response
 
     if should_bypass_research(query):
         # Save the costly retrieval, citation-verifier, and human-review stages
@@ -431,15 +511,19 @@ async def research_agent(request: AskRequest, db: AsyncSession = Depends(get_db)
             with step_timer(event, "intent gate: bypass research workflow"):
                 pass
             with step_timer(event, "brief out-of-scope response") as llm_step:
-                response, usage = llm_service.generate_response_with_usage(
-                    query,
-                    [],
-                    system_prompt=OUT_OF_SCOPE_REPLY_PROMPT,
-                    thinking_mode=False,
-                    reasoning_mode="low",
-                    max_completion_tokens=128,
-                    answer_instruction="Reply briefly and directly in one or two sentences.",
-                )
+                try:
+                    response, usage = llm_service.generate_response_with_usage(
+                        query,
+                        [],
+                        system_prompt=OUT_OF_SCOPE_REPLY_PROMPT,
+                        thinking_mode=False,
+                        reasoning_mode="low",
+                        max_completion_tokens=128,
+                        answer_instruction="Reply briefly and directly in one or two sentences.",
+                    )
+                except Exception:
+                    await fail_idempotency(db, idempotency_claim)
+                    raise
             event["api_calls_made"].append(f"llm ({settings.llm_provider})")
             event["final_response"] = response
             event["reasoning_mode"] = getattr(
@@ -464,7 +548,7 @@ async def research_agent(request: AskRequest, db: AsyncSession = Depends(get_db)
             event["response_time_seconds"] = llm_step["seconds"]
 
         logger.info("Research workflow bypassed for greeting/off-topic query")
-        return {
+        response_body = {
             "query": query,
             "response": response,
             "status": "complete",
@@ -475,6 +559,15 @@ async def research_agent(request: AskRequest, db: AsyncSession = Depends(get_db)
             "sources": [],
             "response_time_seconds": round(time.time() - start_time, 2),
         }
+        try:
+            await complete_idempotency(db, idempotency_claim, response_body)
+        except Exception as exc:
+            await fail_idempotency(db, idempotency_claim)
+            raise HTTPException(
+                status_code=503,
+                detail="Could not cache the research response; retry with the same Idempotency-Key.",
+            ) from exc
+        return response_body
 
     print(f"\n=== LANGGRAPH RESEARCH RUN ===\nquery: {query}", flush=True)
 
@@ -528,7 +621,7 @@ async def research_agent(request: AskRequest, db: AsyncSession = Depends(get_db)
             flush=True,
         )
 
-        return {
+        response_body = {
             "query": query,
             "response": result.get("answer", ""),
             "status": result.get("status", "complete"),
@@ -537,33 +630,59 @@ async def research_agent(request: AskRequest, db: AsyncSession = Depends(get_db)
             "verification_note": result.get("verification_note"),
             "reasoning_mode": result.get("mode"),
             "thread_id": result.get("thread_id"),
+            "approval_round": result.get("approval_round", 0),
             "sources": result.get("sources", []),
             "response_time_seconds": round(time.time() - start_time, 2),
             "agent": True,
         }
+        if result.get("status") == "pending_approval" and result.get("thread_id"):
+            db.add(ResearchApprovalState(
+                thread_id=result["thread_id"],
+                current_round=0,
+                state="pending",
+                updated_at=datetime.now(timezone.utc),
+            ))
+        try:
+            await complete_idempotency(db, idempotency_claim, response_body)
+            if idempotency_claim is None:
+                await db.commit()
+        except Exception as exc:
+            await fail_idempotency(db, idempotency_claim)
+            raise HTTPException(
+                status_code=503,
+                detail="Could not cache the research response; retry with the same Idempotency-Key.",
+            ) from exc
+        return response_body
 
+    except HTTPException:
+        await fail_idempotency(db, idempotency_claim)
+        raise
     except Exception as e:
         print(f"[LANGGRAPH] agent failed ({e}) - falling back to direct RAG", flush=True)
         logger.warning(f"Research agent failed ({e}); falling back to direct RAG")
-        embedding = await embedding_service.aembed_text(query)
-        chunks = (
-            await RetrievalService.search_hybrid_chunks(db, embedding, query, top_k=settings.max_results)
-            if settings.hybrid_search
-            else await RetrievalService.search_similar_chunks(
-                db, embedding, top_k=settings.max_results,
-                candidate_k=settings.retrieval_candidate_k,
+        try:
+            embedding = await embedding_service.aembed_text(query)
+            chunks = (
+                await RetrievalService.search_hybrid_chunks(db, embedding, query, top_k=settings.max_results)
+                if settings.hybrid_search
+                else await RetrievalService.search_similar_chunks(
+                    db, embedding, top_k=settings.max_results,
+                    candidate_k=settings.retrieval_candidate_k,
+                )
             )
-        )
-        fallback_policy = classify_generation_policy(query)
-        response, _ = llm_service.generate_response_with_usage(
-            query,
-            chunks,
-            thinking_mode=fallback_policy.extended_reasoning,
-            reasoning_mode=fallback_policy.reasoning_effort,
-            max_completion_tokens=fallback_policy.completion_token_limit,
-            answer_instruction=fallback_policy.answer_instruction,
-        )
-        return {
+            fallback_policy = classify_generation_policy(query)
+            response, _ = llm_service.generate_response_with_usage(
+                query,
+                chunks,
+                thinking_mode=fallback_policy.extended_reasoning,
+                reasoning_mode=fallback_policy.reasoning_effort,
+                max_completion_tokens=fallback_policy.completion_token_limit,
+                answer_instruction=fallback_policy.answer_instruction,
+            )
+        except Exception:
+            await fail_idempotency(db, idempotency_claim)
+            raise
+        response_body = {
             "query": query,
             "response": response,
             "status": "complete",
@@ -572,6 +691,15 @@ async def research_agent(request: AskRequest, db: AsyncSession = Depends(get_db)
             "sources": chunks[:3],
             "response_time_seconds": round(time.time() - start_time, 2),
         }
+        try:
+            await complete_idempotency(db, idempotency_claim, response_body)
+        except Exception as exc:
+            await fail_idempotency(db, idempotency_claim)
+            raise HTTPException(
+                status_code=503,
+                detail="Could not cache the research response; retry with the same Idempotency-Key.",
+            ) from exc
+        return response_body
 
 
 @router.post("/research/{thread_id}/approve")
@@ -579,7 +707,9 @@ async def research_approve(
     thread_id: str,
     decision: str = "approve",
     review: Optional[ReviewFeedback] = None,
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    approval_round: int = 0,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ):
     """Resume a research run paused at the human-approval gate."""
     if decision not in {"approve", "revise"}:
@@ -590,15 +720,72 @@ async def research_approve(
             status_code=400,
             detail="feedback is required when requesting a revision",
         )
+    if approval_round < 0:
+        raise HTTPException(status_code=400, detail="approval_round must be non-negative")
+    if not idempotency_key:
+        raise HTTPException(
+            status_code=400,
+            detail="Idempotency-Key is required for approval and revision commands.",
+        )
+    command_key = idempotency_key.strip()
+    if not command_key or len(command_key) > 200:
+        raise HTTPException(status_code=400, detail="Invalid Idempotency-Key header")
     try:
+        claim = await claim_idempotency(
+            db,
+            scope=f"research-approval:{thread_id}",
+            key=f"round-{approval_round}",
+            payload={
+                "thread_id": thread_id,
+                "approval_round": approval_round,
+                "decision": decision,
+                "feedback": feedback or "",
+                "command_key": command_key,
+            },
+        )
+        if claim and claim.is_replay:
+            return claim.cached_response
+
+        approval_state = (
+            await db.execute(
+                select(ResearchApprovalState)
+                .where(ResearchApprovalState.thread_id == thread_id)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if approval_state is None or approval_state.state != "pending":
+            raise HTTPException(
+                status_code=409,
+                detail="This research thread is not awaiting an approval decision.",
+            )
+        if approval_state.current_round != approval_round:
+            raise HTTPException(
+                status_code=409,
+                detail="This approval round is no longer current.",
+            )
+
         from agent_orchestration import resume_approval
-        return await resume_approval(
+        response_body = await resume_approval(
             thread_id,
             db,
             decision,
             feedback=feedback,
+            approval_round=approval_round,
         )
+        if response_body.get("status") == "pending_approval":
+            approval_state.current_round = response_body.get(
+                "approval_round", approval_round + 1
+            )
+        else:
+            approval_state.state = "completed"
+        approval_state.updated_at = datetime.now(timezone.utc)
+        await complete_idempotency(db, claim, response_body)
+        return response_body
     except Exception as e:
+        if "claim" in locals():
+            await fail_idempotency(db, claim)
+        if isinstance(e, HTTPException):
+            raise
         raise HTTPException(status_code=400, detail=f"Could not resume run: {e}")
 
 

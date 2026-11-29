@@ -14,6 +14,7 @@ function DocumentUpload({ apiUrl, onDocumentUploaded }) {
   const [processingStatus, setProcessingStatus] = useState(null);
   const fileInputRef = useRef(null);
   const onDocumentUploadedRef = useRef(onDocumentUploaded);
+  const uploadIdempotencyKeyRef = useRef(null);
 
   useEffect(() => {
     onDocumentUploadedRef.current = onDocumentUploaded;
@@ -85,9 +86,11 @@ function DocumentUpload({ apiUrl, onDocumentUploaded }) {
     if (validationError) {
       setError(validationError);
       setFile(null);
+      uploadIdempotencyKeyRef.current = null;
     } else {
       setFile(selectedFile);
       setError('');
+      uploadIdempotencyKeyRef.current = window.crypto.randomUUID();
       setResult(null);
     }
   };
@@ -124,6 +127,9 @@ function DocumentUpload({ apiUrl, onDocumentUploaded }) {
     setResult(null);
     setError('');
     setProcessingStatus(null);
+    if (!uploadIdempotencyKeyRef.current) {
+      uploadIdempotencyKeyRef.current = window.crypto.randomUUID();
+    }
 
     try {
       const formData = new FormData();
@@ -134,7 +140,10 @@ function DocumentUpload({ apiUrl, onDocumentUploaded }) {
         `${apiUrl}/documents/upload`,
         formData,
         {
-          headers: { 'Content-Type': 'multipart/form-data' },
+          headers: {
+            'Content-Type': 'multipart/form-data',
+            'Idempotency-Key': uploadIdempotencyKeyRef.current,
+          },
           timeout: 120000, // only transfer + queue insertion; processing runs in the worker
           onUploadProgress: (progressEvent) => {
             const pct = Math.round(
@@ -149,6 +158,7 @@ function DocumentUpload({ apiUrl, onDocumentUploaded }) {
       setProcessingStatus(response.data);
       setProcessingDocumentId(response.data.document_id);
       setFile(null);
+      uploadIdempotencyKeyRef.current = null;
       if (fileInputRef.current) fileInputRef.current.value = '';
 
       if (onDocumentUploaded) onDocumentUploaded();
@@ -180,7 +190,10 @@ function DocumentUpload({ apiUrl, onDocumentUploaded }) {
             <select
               id="doc-type"
               value={docType}
-              onChange={(e) => setDocType(e.target.value)}
+              onChange={(e) => {
+                setDocType(e.target.value);
+                uploadIdempotencyKeyRef.current = null;
+              }}
               className="form-control"
               disabled={uploading}
             >

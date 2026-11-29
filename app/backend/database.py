@@ -2,14 +2,25 @@
 Database models and session management
 """
 
-from sqlalchemy import Column, Computed, Index, Integer, String, Text, DateTime, ForeignKey, create_engine
+from sqlalchemy import (
+    Column,
+    Computed,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    create_engine,
+)
 from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import relationship, Session, sessionmaker
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy import event
-from datetime import datetime
+from datetime import datetime, timezone
 from pgvector.sqlalchemy import Vector
 from config import settings
 from async_operations_logging import async_operation, log_event
@@ -36,6 +47,102 @@ class Document(Base):
 
     def __repr__(self):
         return f"<Document(id={self.id}, title='{self.title}', type='{self.document_type}')>"
+
+
+class DocumentFingerprint(Base):
+    """Unique content fingerprints mapped to the canonical document row."""
+
+    __tablename__ = "document_fingerprints"
+    __table_args__ = (
+        UniqueConstraint("kind", "digest", name="uq_document_fingerprints_kind_digest"),
+        Index("idx_document_fingerprints_document_id", "document_id"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    kind = Column(String(24), nullable=False)
+    digest = Column(String(64), nullable=False)
+    document_id = Column(
+        Integer,
+        ForeignKey("documents.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    created_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
+class IdempotencyRequest(Base):
+    """Cached result and lease for a client-supplied idempotency key."""
+
+    __tablename__ = "idempotency_requests"
+    __table_args__ = (
+        UniqueConstraint("scope", "key", name="uq_idempotency_requests_scope_key"),
+        Index("idx_idempotency_requests_expires_at", "expires_at"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    scope = Column(String(200), nullable=False)
+    key = Column(String(200), nullable=False)
+    request_hash = Column(String(64), nullable=False)
+    state = Column(String(20), nullable=False, default="in_progress")
+    response = Column(JSONB)
+    created_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+    updated_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+    lease_expires_at = Column(DateTime(timezone=True), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    lease_token = Column(String(36), nullable=False)
+
+
+class DocumentProcessingOutbox(Base):
+    """Durable request to enqueue processing after the document transaction commits."""
+
+    __tablename__ = "document_processing_outbox"
+    __table_args__ = (
+        UniqueConstraint("document_id", name="uq_document_processing_outbox_document_id"),
+        Index("idx_document_processing_outbox_state", "state"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    document_id = Column(
+        Integer,
+        ForeignKey("documents.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    state = Column(String(20), nullable=False, default="pending")
+    job_id = Column(Integer)
+    attempts = Column(Integer, nullable=False, default=0)
+    last_error = Column(String(300))
+    created_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+    dispatched_at = Column(DateTime(timezone=True))
+
+
+class ResearchApprovalState(Base):
+    """Current human-review round, serialized per LangGraph thread."""
+
+    __tablename__ = "research_approval_states"
+
+    thread_id = Column(String(36), primary_key=True)
+    current_round = Column(Integer, nullable=False, default=0)
+    state = Column(String(20), nullable=False, default="pending")
+    updated_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
 
 
 class DocumentChunk(Base):
