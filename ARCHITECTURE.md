@@ -10,25 +10,26 @@ This document provides a high‑level description of the main components and dat
 - **Location:** `app/backend/`
 - **Entry point:** `main.py` - configures FastAPI, mounts routers and database dependency.
 - **Routes:**
-  - `routes/documents.py` validates and saves uploads, returns HTTP 202, exposes status polling, and handles listing/retrieval/deletion.
-  - `routes/queries.py` handles search, chat (`/ask`), the LangGraph research agent (`/research`), person/family lookups and history.
+  - `routes/documents.py` validates uploads, preflights content fingerprints, returns HTTP 202 for accepted uploads, exposes status polling, and handles listing/retrieval/deletion.
+  - `routes/queries.py` handles idempotent search/chat (`/ask`), the LangGraph research agent (`/research`), person/family lookups, history, and approval commands.
 - **Services:**
   - `document_processor.py` handles ingestion, text extraction, chunking and entity extraction.
+  - `document_fingerprints.py` computes byte and normalized extracted-text fingerprints; `idempotency.py` stores request claims and cached responses.
   - `embedding_service.py` wraps the embeddings API — local Ollama `nomic-embed-text` by default, with OpenAI (`text-embedding-3-small`) and Azure Foundry as alternatives.
   - `retrieval_service.py` provides vector similarity searches against pgvector tables plus specialized ancestry queries. It also fuses vector cosine with Postgres full-text search (BM25-style `ts_rank`) via Reciprocal Rank Fusion, gated by `HYBRID_SEARCH` (see §1.10).
   - `llm_service.py` is responsible for generating chatbot responses using the selected language model — **DeepSeek** by default (primary), with **Groq** as secondary.
   - `agent_orchestration.py` builds the multi-step LangGraph research agent (`/research`) on top of the services above — classify → retrieve → generate → verify → approve.
   - `answer_verifier.py` runs the post-generation honesty audit on `/ask` — a second LLM pass that replaces unsupported (hallucinated / instruction-injected) drafts with an honest refusal.
-  - `document_queue.py` registers the Procrastinate app and document job; `document_processing.py` runs extraction, chunking, embeddings, footnote linking, ancestry extraction, and idempotent storage in the worker.
+  - `document_queue.py` registers the Procrastinate app and document job and dispatches the durable outbox; `document_processing.py` runs extraction, chunking, embeddings, footnote linking, ancestry extraction, and retry-safe storage in the worker.
 - **Database models:**
-  - Defined in `database.py` (e.g. `Document`, `Chunk`, `AncestryRecord`, `QueryHistory`).
+  - Defined in `database.py` (including `DocumentFingerprint`, `IdempotencyRequest`, `DocumentProcessingOutbox`, and `ResearchApprovalState`).
   - Live database access uses the centralized SQLAlchemy `AsyncEngine` / `AsyncSessionLocal` factory. A centralized sync engine/session remains for offline scripts that need synchronous APIs.
 
 ### 1.2 Database (Supabase)
 - **Supabase** (managed PostgreSQL) with the **pgvector** extension for storing numerical embeddings.
 - **Connection:** configured through `DATABASE_URL` in `.env` (Supabase Dashboard → Project Settings → Database → Connection string).
-- **Schema:** created by running `database/supabase_setup.sql` in the Supabase SQL Editor, or automatically when the backend starts (`Base.metadata.create_all`).
-- **Tables:** Documents, DocumentChunks, AncestryRecords, QueryHistory, DocumentFootnotes.
+- **Schema:** the base schema can be created with `database/supabase_setup.sql` or `Base.metadata.create_all`. Apply versioned application migrations explicitly; `create_all` does not replace required data backfills or Procrastinate's separate queue-schema migration.
+- **Tables:** Documents, DocumentChunks, AncestryRecords, QueryHistory, DocumentFootnotes, DocumentFingerprints, IdempotencyRequests, DocumentProcessingOutbox, and ResearchApprovalStates.
 - Embeddings are stored as vector columns so that similarity queries (cosine distance) can be run inside SQL.
 
 #### Database Schema Diagram
@@ -38,6 +39,8 @@ erDiagram
     documents ||--o{ document_chunks : "1:N"
     documents ||--o{ ancestry_data : "1:N"
     documents ||--o{ document_footnotes : "1:N"
+    documents ||--o{ document_fingerprints : "1:N"
+    documents ||--o| document_processing_outbox : "1:0..1"
     document_chunks ||--o{ document_footnotes : "1:1 optional"
 
     documents {
@@ -93,7 +96,42 @@ erDiagram
         text footnote_text
         int page_number
     }
+
+    document_fingerprints {
+        int id PK
+        varchar kind
+        varchar digest
+        int document_id FK
+        timestamp created_at
+    }
+
+    idempotency_requests {
+        int id PK
+        varchar scope
+        varchar key
+        varchar request_hash
+        varchar state
+        jsonb response
+        timestamp expires_at
+    }
+
+    document_processing_outbox {
+        int id PK
+        int document_id FK UK
+        varchar state
+        int job_id
+        int attempts
+    }
+
+    research_approval_states {
+        varchar thread_id PK
+        int current_round
+        varchar state
+        timestamp updated_at
+    }
 ```
+
+`document_fingerprints` is unique on `(kind, digest)`, `idempotency_requests` on `(scope, key)`, and `document_processing_outbox` on `document_id`.
 
 ### 1.3 AI/ML Services
 - **Embeddings provider:** OpenAI (or locally hosted model) used by `embedding_service`.
@@ -128,7 +166,7 @@ The application runs as plain local processes — no Docker:
   - `generate` — drafts the answer under the policy's per-call cap, with concise-answer instructions that still allow complete lists/multi-part answers. On empty/provider-error generation, or after unsupported/malformed low-effort verification, it can regenerate once at high effort using the same retrieved context. The separate cumulative usage counter (`AGENT_TOKEN_BUDGET`) remains run-level accounting, not a per-call limit.
   - `verify` — a separate no-reasoning call capped at 96 completion tokens accepts exact `OK` or `UNSUPPORTED` with bracketed/plain numeric citation IDs or `none`. It normalizes IDs and records a `supported`, `unsupported`, `malformed`, or verifier-error status; only exact `OK` is verified. The direct `/ask` verifier uses its own 128-token cap and structured verdict prompt.
   - `approve` — with `REQUIRE_HUMAN_APPROVAL=true` (the current default), LangGraph interrupts and the React chatbot or lineage summary shows the draft, evidence, verifier note, and Approve / Request revision controls. `approve` completes the graph. `revise` requires feedback, regenerates using the same retrieved context, re-verifies, then pauses for a fresh decision. With the setting false, the node auto-approves.
-- **State & resume:** the graph is keyed by `thread_id` and currently uses in-memory `MemorySaver`. The API resumes a paused run through `POST /api/queries/research/{thread_id}/approve?decision=approve|revise`; revision requests also include JSON feedback. MemorySaver state and the React pending-review card do not survive process restart or browser refresh. Use a persistent checkpointer and persisted review records for durable production approvals.
+- **State & resume:** the graph is keyed by `thread_id` and currently uses in-memory `MemorySaver`. The API resumes a paused run through `POST /api/queries/research/{thread_id}/approve?decision=approve|revise`; revision requests also include JSON feedback. The per-thread approval round and command idempotency result are persisted, but MemorySaver graph state and the React pending-review card do not survive process restart or browser refresh. A persistent LangGraph checkpointer is still required for restart-durable pending approvals.
 - **Frontend routing:** the React chatbot and Family Lineage Explorer's generated AI summary call `/api/queries/research`, not the direct `/api/queries/ask` route. `/ask` remains available to API callers and does not use the LangGraph approval pause. Retrieval-only family and document-search endpoints are unchanged.
 - **Intent gate:** before `run_research`, `/research` checks for standalone greetings and clearly unrelated requests. Those get one short LLM reply with reasoning disabled and bypass embedding, retrieval, verification, and approval. It returns `research_bypassed: true` with no sources. Ambiguous requests continue to LangGraph to avoid discarding questions about unfamiliar uploaded material.
 - **Failure behavior:** the `/research` endpoint falls back to direct RAG if the agent raises an exception; that fallback does not enter human review, and the UI shows a notice. Every agent node records timings and tool calls into `rag_summary.json`.
@@ -165,10 +203,14 @@ The application runs as plain local processes — no Docker:
 
 ### 1.11 Durable asynchronous document ingestion (Procrastinate)
 - **Queue:** `document_queue.py` uses Procrastinate 3.12.0 with its async Psycopg 3 connector and the existing `DATABASE_URL`/Supabase PostgreSQL database. Procrastinate's own versioned schema is required; it is not a hand-written job table and is not applied automatically by FastAPI startup.
-- **Upload/API role:** `POST /api/documents/upload` keeps the extension, size, and magic-byte checks, stores the original file, commits a document row with `queued` status, then enqueues only the document ID. It returns HTTP 202 and a job ID. Queue submission follows the application-row commit, so an API crash in that small gap can leave a queued row; `requeue_stale_document_jobs.py` provides recovery. A per-document Procrastinate queueing lock prevents duplicate waiting jobs.
-- **Worker role:** `run_document_worker.py` is a separate process. Each task opens short-lived SQLAlchemy sessions; it never receives a request session or `UploadFile`. The direct pipeline embeds before opening the final write transaction, then deletes old footnotes/chunks/ancestry and inserts replacements atomically. The optional `USE_AGENT_PROCESSING` path is retained and clears previous rows before invoking its existing agent storage tool, so a retry does not append duplicate ancestry records.
+- **Upload validation and deduplication:** `POST /api/documents/upload` checks extension, size, and magic bytes, then extracts searchable text before accepting the upload. Extraction and hashing run off the FastAPI event loop. The system computes SHA-256 fingerprints of the original bytes and of extracted text after Unicode NFC normalization, whitespace-run collapse, and trimming. The text fingerprint ignores filename and file metadata but preserves case, punctuation, and numbers; this is exact normalized-text matching, not fuzzy or semantic matching. The extracted text used later for processing is not rewritten by fingerprint normalization.
+- **Upload idempotency:** the frontend sends an `Idempotency-Key` for each logical upload and reuses it on retries. The request fingerprint covers the file-byte hash, filename, and document type. Reusing the same key and payload replays the cached response for 24 hours; reusing it with a different payload returns `409 Conflict`. A different key for already-uploaded content is handled as a duplicate and returns `409` with the existing document ID, title, and status. `/search`, `/ask`, and `/research` also support request idempotency; approval/revision commands require a key and include the approval round in their command identity.
+- **Transactional outbox:** when accepting a new document, the API commits the queued document, its two uniquely constrained fingerprints, its idempotency response, and its `document_processing_outbox` row together. It then attempts immediate dispatch; the worker's outbox poller retries pending dispatches. This closes the database-commit/queue-enqueue gap. `document_fingerprints` has a unique constraint on `(kind, digest)`, and `document_processing_outbox.document_id` is unique.
+- **Worker role and delivery guarantees:** `run_document_worker.py` is a separate process. Each task opens short-lived SQLAlchemy sessions; it never receives a request session or `UploadFile`. Processing is at-least-once, not exactly-once: the worker claims a document before processing, duplicate delivery is guarded, and direct-pipeline rows are replaced atomically after embeddings are ready. The optional `USE_AGENT_PROCESSING` path clears prior rows before invoking its existing agent storage tool. Transient provider/database failures use bounded retries.
+- **Deletion coordination:** a stale job skips processing if its document was deleted before it was claimed. Deletion of a currently processing document returns `409`; a repeated deletion of an already-missing document returns `404`.
 - **Status and errors:** metadata records `queued`, `processing`, `completed`, or `failed`, plus stage/progress, job ID, and a short safe error. `GET /api/documents/{id}/status` exposes only those fields and result counts. The React uploader polls every two seconds and stops on terminal status. Stack traces, secrets, and document contents are not in this response.
-- **Retries:** only recognized transient network/provider/PostgreSQL failures are wrapped in the task's `RetryStrategy`; default is three total attempts with exponential wait. Invalid files and other permanent failures are marked failed and are not retried. Task logs include job/document IDs, attempt, status, exception type, and elapsed time, not document text or credentials.
+- **Retries and observability:** only recognized transient network/provider/PostgreSQL failures are wrapped in the task's `RetryStrategy`; default is three total attempts with exponential wait. Invalid files and other permanent failures are marked failed and are not retried. Deduplication logs include IDs and fingerprint type/status, not extracted text or raw idempotency keys.
+- **Application migration and backfill:** before deploying code that uses these tables, apply `database/migrations/20261128_document_idempotency.sql` to the target database. Then, from `app/backend`, run `python backfill_document_fingerprints.py --dry-run`, review collisions and un-fingerprinted documents, and run `python backfill_document_fingerprints.py --apply` only when safe. The backfill does not merge or delete records; preserve colliding documents and resolve their canonical fingerprint mapping before considering the backfill complete. The reported dry-run examined 3 documents with no collisions or extraction failures; `--apply` has not been confirmed. Procrastinate's schema migration remains a separate operator step.
 - **Connection budget:** SQLAlchemy pools are configurable and default to size 3 + overflow 1 per process; queue pools default to min 1 / max 2. Worker concurrency defaults to 1. One API process plus one worker therefore permits about 12 application connections at the configured ceilings (excluding optional Azure dual-write and other clients), within the observed database cap of 60. Recalculate if process counts or services change; a `pg_stat_activity` snapshot is not a sizing guarantee.
 - **Storage limitation:** local upload paths work only when API and worker share a host/filesystem. Multi-host deployments must move uploads to shared durable object storage and pass a storage key to the worker.
 - **Operator commands** (run from `app/backend`, after installing requirements):
@@ -180,32 +222,36 @@ The application runs as plain local processes — no Docker:
 
 ### 1.12 Async PostgreSQL and embedding I/O
 - **Application SQL:** `database.py` owns the `asyncpg`-backed SQLAlchemy `AsyncEngine` and `async_sessionmaker`; upload/status/document routes, `/ask`, `/research`, retrieval methods, document persistence, and stale-job recovery await database operations. Each request/job creates and closes its own `AsyncSession`; sessions are not shared between concurrent tasks.
-- **Queue isolation:** Procrastinate remains on its existing Psycopg connector, schema, locks, and retry policy. It has a separate pool. No queue schema or application data migration is introduced for async SQL access.
+- **Queue isolation:** Procrastinate remains on its existing Psycopg connector, schema, locks, and retry policy. It has a separate pool. The async SQL access change itself requires no schema migration, but the fingerprint/idempotency/outbox/approval feature requires the explicit application migration described in §1.11; Procrastinate's queue schema is migrated separately.
 - **Pool budget:** SQLAlchemy defaults are pool size 3 plus overflow 1 per engine/process. Procrastinate defaults to max size 2. One API process and one worker therefore have an approximate primary-database ceiling of 12 connections (4 SQLAlchemy + 2 queue per process), excluding optional Azure dual-write and external clients. Recalculate for additional processes and the shared 60-connection database cap.
 - **Embeddings:** a process-lifetime `httpx.AsyncClient` handles Ollama `/api/embed`; configured OpenAI/Azure embedding backends use async SDK clients. Request timeout defaults to 120 seconds and `EMBEDDING_MAX_CONCURRENCY=1` bounds simultaneous embedding requests. Only transient network/timeouts and retryable provider statuses receive a bounded retry. Clients and async SQLAlchemy pools close at API/worker shutdown.
 - **CPU work:** PDF/DOCX extraction, footnote processing, and ancestry parsing run in `asyncio.to_thread` so file/CPU parsing does not monopolize the event loop. LLM completion transport remains synchronous in this migration; the direct `/ask` verifier runs in a thread, and LangGraph runs its synchronous nodes through its async graph executor.
 - **Sync compatibility:** `retrieval_service_sync.py` serves the synchronous `rag_evaluation.py` CLI. `extract_entities.py` intentionally uses the centralized sync SQLAlchemy and embedding APIs. `DatabaseStorageTool._run` remains as a sync compatibility entry point; live async agent execution uses `_arun`, which awaits embeddings and uses its own `AsyncSession`.
-- **Setup:** install updated `app/backend/requirements.txt` in the existing venv to add `asyncpg`; no additional queue service or database DDL is required.
+- **Setup:** install updated `app/backend/requirements.txt` in the existing venv to add `asyncpg`. For document idempotency and the transactional outbox, apply the application SQL migration and backfill as described in §1.11.
 
 ## 2. Data Flow
 
 1. **Document ingestion:**
-   - User uploads a file via frontend or curl; the API validates it, saves it, records `queued`, and enqueues a document ID in Procrastinate, returning HTTP 202.
-   - A separate worker loads the file and runs `DocumentProcessor`, chunking (fixed or semantic), embedding, footnote linking, and ancestry extraction. It commits new direct-pipeline rows atomically and publishes status for frontend polling.
+   - The frontend uploads a file with an `Idempotency-Key`. The API validates it and computes byte and normalized-text fingerprints before acceptance; a request with a different key for matching content gets `409`, while a same-key/same-payload retry replays the original response.
+   - For an accepted document, the API atomically commits the queued document, fingerprints, cached idempotency response, and outbox row, then returns HTTP 202. An outbox dispatcher enqueues the document ID in Procrastinate; a separate worker performs full extraction, chunking (fixed or semantic), embedding, footnote linking, and ancestry extraction.
+   - The worker publishes processing status for frontend polling. Delivery is at-least-once, with document claims and retry-safe storage (atomic row replacement in the direct pipeline) protecting retries.
 
 2. **Semantic search and chatbot queries:**
    - When a query is received (`/search` or `/ask`), the backend obtains an embedding for the query text.
    - `RetrievalService` executes vector similarity queries on the `document_chunks` and/or ancestry tables to find top‑k matches. With `HYBRID_SEARCH=true` it also runs a Postgres full-text query and fuses the two ranked lists via Reciprocal Rank Fusion (see §1.10).
    - For `/ask` endpoints, the top results are packaged as delimited, escaped context (`<retrieved_document>` blocks) and passed to `llm_service.generate_response()`, which composes a prompt and posts it to the LLM. With `VERIFY_ANSWERS=true`, `answer_verifier.py` then audits the draft against the retrieved context and may replace unsupported answers with an honest refusal before the response is returned to the frontend.
-   - All queries are optionally logged in `QueryHistory`.
+   - `/search`, `/ask`, and `/research` can use idempotency keys to replay identical client retries without repeating model work or query-history writes. All queries are optionally logged in `QueryHistory`.
 
-3. **Agentic research (`/research`):**
+3. **Approval and revision commands:**
+   - Approval/revision commands require an `Idempotency-Key` and approval round. The database serializes each thread's round transition and replays completed command responses; the in-memory LangGraph checkpointer still prevents resuming pending graph work after an API restart.
+
+4. **Agentic research (`/research`):**
    - A lightweight intent gate first short-circuits standalone greetings and clearly unrelated requests to one brief LLM response. Other queries enter the LangGraph workflow, which classifies, retrieves context, generates a draft, verifies citations, and waits for human approval when enabled. Per-node timings and tool calls are logged to `rag_summary.json`. On graph errors, the endpoint falls back to the direct `/ask`-style pipeline, which does not use the approval pause.
 
-3. **Family/person lookups:**
+5. **Family/person lookups:**
    - Requests to `/person/{name}` and `/family/{name}` trigger specialized database queries that use indexed ancestry data to locate matching records or connected family members.
 
-4. **Frontend rendering:**
+6. **Frontend rendering:**
    - Results from API calls are presented in a user‑friendly manner: chat messages with sources, lists of documents, or tree visualizations built from returned records.
 
 ## 3. Extensibility Points
