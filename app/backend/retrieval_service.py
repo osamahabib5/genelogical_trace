@@ -29,7 +29,7 @@ class RetrievalService:
         """
         try:
             candidate_k = candidate_k or settings.retrieval_candidate_k
-            embedding_str = "[" + ",".join(str(x) for x in embedding) + "]"
+            embedding_param = list(embedding)
 
             if keyword:
                 sql = text("""
@@ -49,7 +49,7 @@ class RetrievalService:
                     LIMIT :top_k
                 """)
                 rows = (await db.execute(sql, {
-                    "embedding": embedding_str,
+                    "embedding": embedding_param,
                     "keyword": f"%{keyword}%",
                     "top_k": candidate_k
                 })).fetchall()
@@ -78,7 +78,7 @@ class RetrievalService:
             """)
 
             rows = (await db.execute(sql, {
-                "embedding": embedding_str,
+                "embedding": embedding_param,
                 "top_k": candidate_k
             })).fetchall()
 
@@ -134,7 +134,6 @@ class RetrievalService:
     @staticmethod
     async def _vector_chunk_rows(db: AsyncSession, embedding: List[float], top_k: int):
         """Raw vector-similarity rows for document chunks (no footnote join)."""
-        embedding_str = "[" + ",".join(str(x) for x in embedding) + "]"
         sql = text("""
             SELECT
                 dc.id,
@@ -150,7 +149,10 @@ class RetrievalService:
             ORDER BY dc.embedding <=> CAST(:embedding AS vector)
             LIMIT :top_k
         """)
-        return (await db.execute(sql, {"embedding": embedding_str, "top_k": top_k})).fetchall()
+        return (await db.execute(sql, {
+            "embedding": list(embedding),
+            "top_k": top_k,
+        })).fetchall()
 
     @staticmethod
     async def _fts_chunk_rows(db: AsyncSession, query: str, top_k: int):
@@ -295,8 +297,6 @@ class RetrievalService:
     @staticmethod
     async def search_ancestry_data(db: AsyncSession, embedding: List[float], top_k: int = 5) -> List[Dict]:
         try:
-            embedding_str = "[" + ",".join(str(x) for x in embedding) + "]"
-
             sql = text("""
                 SELECT id, person_name, birth_date, birth_location,
                        death_date, death_location, occupation,
@@ -308,7 +308,7 @@ class RetrievalService:
             """)
 
             results = (await db.execute(sql, {
-                "embedding": embedding_str,
+                "embedding": list(embedding),
                 "top_k": top_k
             })).fetchall()
 

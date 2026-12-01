@@ -335,6 +335,7 @@ async def mark_queued_for_retry(document_id: int, job_id: Optional[int] = None) 
         document_id,
         "queued",
         stage="retry scheduled",
+        progress=0,
         error_message="A temporary processing issue occurred. Another attempt is scheduled.",
         job_id=job_id,
     )

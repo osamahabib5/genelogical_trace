@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import time
 from pathlib import Path
 
 from worker_json_logging import JsonArrayLogHandler
@@ -19,7 +20,11 @@ json_log_handler = JsonArrayLogHandler(worker_log_path)
 root_logger.addHandler(json_log_handler)
 
 from config import settings
-from document_queue import app, dispatch_pending_document_jobs
+from document_queue import (
+    app,
+    dispatch_pending_document_jobs,
+    reconcile_stale_document_jobs,
+)
 from database import dispose_async_engines
 from embedding_service import embedding_service
 
@@ -29,11 +34,19 @@ async def _run_worker() -> None:
     try:
         async with app.open_async():
             async def dispatch_outbox() -> None:
+                last_reconciliation = 0.0
                 while True:
                     try:
+                        if time.monotonic() - last_reconciliation >= 60:
+                            last_reconciliation = time.monotonic()
+                            recovered = await reconcile_stale_document_jobs()
+                            if recovered:
+                                logger.warning(
+                                    "Reconciled %s stale document job(s)", recovered
+                                )
                         await dispatch_pending_document_jobs()
                     except Exception:
-                        logger.exception("Document processing outbox poll failed")
+                        logger.exception("Document recovery/outbox poll failed")
                     await asyncio.sleep(5)
 
             dispatcher = asyncio.create_task(

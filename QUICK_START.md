@@ -165,7 +165,7 @@ GROQ_MODEL=llama-3.1-8b-instant
 EMBEDDING_PROVIDER=ollama
 OLLAMA_BASE_URL=http://localhost:11434
 OLLAMA_EMBED_MODEL=nomic-embed-text
-# Texts per embedding request; raise to 256/512 for faster uploads on slow machines
+# Texts per embedding request
 EMBED_BATCH_SIZE=128
 # OPENAI_API_KEY=sk-your-openai-api-key   # optional for 1536-dim OpenAI embeddings
 
@@ -230,7 +230,7 @@ python test_embedding_batches_size.py
 
 ### Slow performance
 - Wait for document processing to complete (check uploads/)
-- Raise `EMBED_BATCH_SIZE` (256/512) in `.env` to speed up uploads on CPU-only machines
+- The configured `EMBED_BATCH_SIZE` is 128; restart the worker after changing it
 - Rebuilding indexes may help:
   ```sql
   REINDEX INDEX idx_chunks_embedding;

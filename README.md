@@ -71,7 +71,7 @@ genealogy_traceline/
 │   │   ├── document_queue.py   # Procrastinate app + durable upload task
 │   │   ├── document_processing.py # Worker-side extraction/embedding/storage
 │   │   ├── run_document_worker.py # Separate worker process entry point
-│   │   ├── requeue_stale_document_jobs.py # Recovery for commit/enqueue gap
+│   │   ├── requeue_stale_document_jobs.py # Reconcile interrupted document jobs
 │   │   ├── config.py           # Configuration (reads .env)
 │   │   ├── database.py         # SQLAlchemy models + centralized async/sync session factories
 │   │   ├── document_processor.py # Document processing
@@ -166,8 +166,7 @@ GROQ_MODEL=llama-3.1-8b-instant
 EMBEDDING_PROVIDER=ollama
 OLLAMA_BASE_URL=http://localhost:11434
 OLLAMA_EMBED_MODEL=nomic-embed-text
-# Texts per embedding HTTP request (default 128). 256-512 is the sweet spot
-# for upload speed on CPU-only Ollama machines.
+# Texts per embedding HTTP request.
 EMBED_BATCH_SIZE=128
 
 # Chunking strategy: true = semantic chunks with 'Section: ...' breadcrumbs
@@ -209,8 +208,12 @@ The script creates the `vector` extension, all application tables, indexes, and 
 #### Upload deduplication and idempotency migration
 
 Before deploying the fingerprint/idempotency code to an existing database, run
-`database/migrations/20261128_document_idempotency.sql` in the Supabase SQL
-Editor. Then, from `app/backend`, inspect the existing files and collisions:
+`database/migrations/20261128_document_idempotency.sql`, followed by
+`database/migrations/20261130_idempotency_lease_token.sql`, in the Supabase SQL
+Editor. The second migration adds and backfills `lease_token` when the
+idempotency table already existed, since `CREATE TABLE IF NOT EXISTS` does not
+add missing columns. Then, from `app/backend`, inspect the existing files and
+collisions:
 
 ```powershell
 python backfill_document_fingerprints.py --dry-run
@@ -282,15 +285,31 @@ The current LangGraph checkpointer remains in-memory, so a pending approval
 cannot be resumed after the API process restarts. Use a persistent checkpointer
 before relying on cross-restart approval recovery.
 
-The outbox closes the document-commit/enqueue crash gap. For documents uploaded
-before the outbox migration, or for operator recovery of older queued rows, run
-this recovery command from `app/backend` (or schedule it as an operator task):
+The outbox closes the document-commit/enqueue crash gap. The worker also runs a
+stale-job reconciler once per minute. It considers queued or processing
+documents older than `DOCUMENT_STALE_QUEUE_MINUTES`, checks Procrastinate job
+state and worker heartbeats, and leaves jobs with a live worker untouched.
+Orphaned `doing`/`failed` jobs are retried on their existing job ID where
+supported. A terminal or missing job is replaced through the outbox only after
+the old job is confirmed inactive. Recovery shares the configured total attempt
+limit; exhausted documents are marked failed with a safe message and can be
+deleted. Cancellation is persisted as queued before being re-raised so the
+reconciler can finish recovery after Procrastinate finalizes the interrupted
+job. A delete request also reconciles that document before returning `409`;
+a fresh worker heartbeat preserves the existing protection for active work.
+
+For manual recovery or documents uploaded before the outbox migration, run this
+command from `app/backend`:
 
 ```bash
 python requeue_stale_document_jobs.py
 ```
 
-The recovery script considers only queued rows older than `DOCUMENT_STALE_QUEUE_MINUTES`; Procrastinate's queueing lock prevents a duplicate waiting job for the same document. API and worker processes must access the same upload path. Local disk is suitable only when they share a host; multi-host deployment needs shared durable storage such as an object store.
+The recovery command also dispatches pending outbox entries. Procrastinate's
+per-document lock and row-locked outbox updates prevent duplicate recovery
+dispatches. API and worker processes must access the same upload path. Local
+disk is suitable only when they share a host; multi-host deployment needs
+shared durable storage such as an object store.
 
 **Connection budget:** each API process allows at most four SQLAlchemy connections and two queue connections. Each worker process allows at most four SQLAlchemy connections and two queue connections. With one API process and one worker, the application ceiling is about 12 connections, plus the optional Azure dual-write pool and other services. Recalculate as process counts change and monitor `pg_stat_activity`; do not increase pool sizes based on a single connection snapshot.
 
@@ -359,7 +378,7 @@ DeepSeek and Groq do not offer embedding endpoints, so document embeddings come 
 
 The dimension must match the `vector(...)` column type in the Supabase schema (see `database/supabase_setup.sql`).
 
-Embeddings are generated in batches. `EMBED_BATCH_SIZE` (default 128) controls how many texts go into each embedding request — raise it to 256–512 to cut per-request overhead on slow machines. Failed batches are retried once and then raise an error instead of silently storing zero vectors.
+Embeddings are generated in batches. `EMBED_BATCH_SIZE` is set to 128 in the supplied environment files and is the code default; it controls how many texts go into each embedding request. The worker reads this value at startup, so restart it after changing the setting. Failed batches are retried once and then raise an error instead of silently storing zero vectors.
 
 ### Chunking strategies
 
@@ -694,7 +713,7 @@ REINDEX INDEX idx_ancestry_embedding;
 - Connect through the Supabase **session pooler** (port `5432`) so the pooler manages Postgres connections for you.
 
 ### Embedding Batch Size
-- Tune `EMBED_BATCH_SIZE` in `.env` (default 128). On CPU-only Ollama machines, 256–512 typically minimizes upload time; benchmark with `python test_embedding_batches_size.py`.
+- `EMBED_BATCH_SIZE` is set to 128 in the supplied environment files and code default. A shell environment variable can override `.env`; restart the worker after changing the value.
 
 ## Security Notes
 

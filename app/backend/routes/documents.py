@@ -21,7 +21,10 @@ from database import (
     DocumentProcessingOutbox,
 )
 from config import settings
-from document_queue import dispatch_pending_document_jobs
+from document_queue import (
+    dispatch_pending_document_jobs,
+    reconcile_stale_document_jobs,
+)
 from document_fingerprints import document_fingerprints
 from idempotency import (
     IdempotencyClaim,
@@ -452,7 +455,19 @@ async def delete_document(document_id: int, db: AsyncSession = Depends(get_db)):
             await db.execute(
                 select(Document)
                 .where(Document.id == document_id)
+            )
+        ).scalar_one_or_none()
+        if not document:
+            raise HTTPException(status_code=404, detail="Document not found")
+        status = (document.doc_metadata or {}).get("status", "queued")
+        if status == "processing":
+            await reconcile_stale_document_jobs(document_id=document_id)
+        document = (
+            await db.execute(
+                select(Document)
+                .where(Document.id == document_id)
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
         ).scalar_one_or_none()
         if not document:

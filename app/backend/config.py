@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     # Total attempts including the initial run (3 means two retries).
     document_job_max_attempts: int = 3
     document_job_retry_wait_seconds: int = 5
+    # A queued or processing document must be this old before recovery considers it.
     document_stale_queue_minutes: int = 10
 
     # Azure Database (for dual writing)
